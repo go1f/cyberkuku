@@ -61,6 +61,7 @@ final class PoseWorker {
     private let cancellationLock = NSLock()
     private var cancelled = false
     private let config: PoseConfiguration
+    let usesGPU: Bool
     let signature: String
     static var configuredSignature: String? {
         guard let location = Bundle.main.url(forResource: "pose-backend", withExtension: "json"),
@@ -77,7 +78,8 @@ final class PoseWorker {
             && FileManager.default.fileExists(atPath: resources.appendingPathComponent(config.modelFile).path)
     }
 
-    init() throws {
+    init(useGPU: Bool = false) throws {
+        usesGPU = useGPU
         guard let configURL = Bundle.main.url(forResource: "pose-backend", withExtension: "json"),
               let resources = Bundle.main.resourceURL else { throw workerError("MediaPipe 未配置，请运行后端安装脚本并重新构建。") }
         config = try JSONDecoder().decode(PoseConfiguration.self, from: Data(contentsOf: configURL))
@@ -90,6 +92,7 @@ final class PoseWorker {
             process.arguments = ["-u", resources.appendingPathComponent("pose_worker.py").path,
                                  "--model", resources.appendingPathComponent(config.modelFile).path, "--sha256", config.modelSHA256]
         } else { throw workerError("缺少本地推理运行时。") }
+        if useGPU { process.arguments?.append("--gpu") }
         var environment = ["PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8", "TMPDIR": NSTemporaryDirectory()]
         environment["PYTHONNOUSERSITE"] = "1"
         environment["OMP_NUM_THREADS"] = "2"

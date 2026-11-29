@@ -310,8 +310,11 @@ struct PetMenuPresentation: Equatable {
             catView.changePose(behavior.pose,animated:!reduced)
         }
         catView.advanceAnimation()
-        if catView.isAnimating || edgeTravel != nil || !suppressed && (behavior.edge == nil || hoverPeeking) && !reduced && now-lastPaint >= 1.0/15 {
+        if catView.isAnimating || edgeTravel != nil {
             catView.needsDisplay = true; lastPaint = now
+        } else if !suppressed && (behavior.edge == nil || hoverPeeking) && !reduced && now-lastPaint >= 1.0/15 {
+            catView.requestBreathDisplay(at: now)
+            lastPaint = now
         }
         for (_,view) in bubbles.values where !view.finishedInflating { view.needsDisplay = true }
         ensureTimer()
@@ -552,7 +555,8 @@ struct PetMenuPresentation: Equatable {
         let frames = PetPlacement.bubbles(around:cat.frame,sizes:order.compactMap { bubbles[$0]?.0.frame.size },in:area,seed:layoutSeed,preferred:order.map { stableFrames[$0] })
         for (id,frame) in zip(order,frames) {
             guard let (panel,view) = bubbles[id] else { continue }
-            stableFrames[id] = frame; panel.setFrame(frame,display:true)
+            stableFrames[id] = frame
+            if panel.frame != frame { panel.setFrame(frame, display: true) }
             let head = PetPlacement.headCenter(in:cat.frame); view.target = CGPoint(x:head.x-frame.minX,y:head.y-frame.minY)
         }
     }
@@ -593,7 +597,15 @@ private final class CatCompanionView: NSView {
         return image.cgImage(forProposedRect:nil,context:nil,hints:nil)
     }()
     private static func piece(_ rect: CGRect) -> CGImage? { original?.cropping(to:rect)?.copy(maskingColorComponents:[245,255,245,255,245,255]) }
-    private static let catArtwork = CatCompanionView.piece(CGRect(x:220,y:40,width:540,height:910))
+    private static let catArtwork: CGImage? = {
+        guard let masked = piece(CGRect(x: 220, y: 40, width: 540, height: 910)) else { return nil }
+        // Resolve the white background mask once before AppKit draws the cat and its breath strips.
+        guard let context = CGContext(data: nil, width: masked.width, height: masked.height, bitsPerComponent: 8,
+                                      bytesPerRow: masked.width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return masked }
+        context.draw(masked, in: CGRect(x: 0, y: 0, width: masked.width, height: masked.height))
+        return context.makeImage() ?? masked
+    }()
     private struct BreathStrip {
         let image: CGImage
         let y: CGFloat
@@ -605,7 +617,68 @@ private final class CatCompanionView: NSView {
     }
     private static let artworkScale = (PetPlacement.companionSize.height-2*8*0.6)/910
     private static let edgeDetailMagnification: CGFloat = 1.44
+    private static let breathFrameSteps = 24
+    private static var cachedBackingScale: CGFloat = 0
+    private static var cachedBreathBounds = CGSize.zero
+    private static var breathFrames: [Int: CGImage] = [:]
+    private var lastDrawnBreathStep: Int?
 
+    private static func breathAmplitude(at time: Double) -> Double {
+        let phase = time.truncatingRemainder(dividingBy: 5) / 5
+        let progress = phase < 0.4 ? phase / 0.4 : (1 - phase) / 0.6
+        return (1 - cos(.pi * progress)) / 2
+    }
+
+    private static func breathStep(_ amplitude: Double) -> Int {
+        Int((amplitude * Double(breathFrameSteps)).rounded())
+    }
+
+    func requestBreathDisplay(at time: Double) {
+        let step = Self.breathStep(Self.breathAmplitude(at: time))
+        if step != lastDrawnBreathStep { needsDisplay = true }
+    }
+
+    private func drawCachedBreath(_ breath: Double, in context: CGContext) -> Bool {
+        guard !isAnimating, bounds.origin == .zero,
+              let backingScale = window?.backingScaleFactor else { return false }
+        // Keep a single bounded cache at the current display's backing scale.
+        if Self.cachedBackingScale != backingScale || Self.cachedBreathBounds != bounds.size {
+            Self.breathFrames.removeAll()
+            Self.cachedBackingScale = backingScale
+            Self.cachedBreathBounds = bounds.size
+        }
+        let step = Self.breathStep(breath)
+        let width = Int(ceil(bounds.width * backingScale))
+        let height = Int(ceil(bounds.height * backingScale))
+        if Self.breathFrames[step] == nil {
+            guard let bitmap = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                         bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+                  let art = Self.catArtwork else { return false }
+            bitmap.scaleBy(x: backingScale, y: backingScale)
+            bitmap.interpolationQuality = .high
+            let center = CGPoint(x: bounds.midX, y: bounds.midY)
+            drawArtwork(art, centeredAt: center, in: bitmap)
+            drawBreathStrips(Double(step) / Double(Self.breathFrameSteps), over: art, centeredAt: center, in: bitmap)
+            Self.breathFrames[step] = bitmap.makeImage()
+        }
+        guard let frame = Self.breathFrames[step] else { return false }
+        context.interpolationQuality = .none
+        context.draw(frame, in: CGRect(x: 0, y: 0, width: CGFloat(width) / backingScale, height: CGFloat(height) / backingScale))
+        lastDrawnBreathStep = step
+        return true
+    }
+
+    private func drawBreathStrips(_ breath: Double, over artwork: CGImage, centeredAt center: CGPoint, in context: CGContext) {
+        let scale = Self.artworkScale
+        let origin = CGPoint(x: center.x - CGFloat(artwork.width) * scale / 2,
+                             y: center.y + CGFloat(artwork.height) * scale / 2)
+        for strip in Self.breathStrips {
+            let shift = 5 * breath * strip.curve
+            context.draw(strip.image, in: CGRect(x: origin.x + 260 * scale, y: origin.y - (strip.y + 2) * scale,
+                                                 width: (220 + shift) * scale, height: 2 * scale))
+        }
+    }
     private func drawArtwork(_ art: CGImage, centeredAt center: CGPoint, in context: CGContext, magnification: CGFloat = 1) {
         let scale = Self.artworkScale*magnification
         let size = CGSize(width:CGFloat(art.width)*scale,height:CGFloat(art.height)*scale)
@@ -818,6 +891,7 @@ private final class CatCompanionView: NSView {
     }
     override func draw(_ dirtyRect:NSRect) {
         guard let c = NSGraphicsContext.current?.cgContext else { return }
+        lastDrawnBreathStep = nil
         c.saveGState(); defer { c.restoreGState() }; c.clip(to:bounds)
         c.interpolationQuality = .high
         if let side = folded {
@@ -859,16 +933,14 @@ private final class CatCompanionView: NSView {
         if let draw = artwork.draw { draw(bounds.insetBy(dx: 2, dy: bounds.height * 0.22)); return }
         guard let artwork = Self.catArtwork else { return }
         let center = CGPoint(x:bounds.midX,y:bounds.midY)
-        drawArtwork(artwork,centeredAt:center,in:c)
-        guard breathes && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-        let scale = Self.artworkScale
-        let origin = CGPoint(x:center.x-CGFloat(artwork.width)*scale/2,y:center.y+CGFloat(artwork.height)*scale/2)
-        let phase = now.truncatingRemainder(dividingBy:5)/5, t = phase<0.4 ? phase/0.4 : (1-phase)/0.6
-        let breath = (1-cos(.pi*t))/2
-        for strip in Self.breathStrips {
-            let shift = 5 * breath * strip.curve
-            c.draw(strip.image, in: CGRect(x: origin.x + 260 * scale, y: origin.y - (strip.y + 2) * scale,
-                                           width: (220 + shift) * scale, height: 2 * scale))
+        guard breathes && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            drawArtwork(artwork, centeredAt: center, in: c)
+            return
+        }
+        let breath = Self.breathAmplitude(at: now)
+        if !drawCachedBreath(breath, in: c) {
+            drawArtwork(artwork, centeredAt: center, in: c)
+            drawBreathStrips(breath, over: artwork, centeredAt: center, in: c)
         }
     }
 }

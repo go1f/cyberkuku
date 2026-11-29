@@ -26,7 +26,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let desktop = DesktopCoordinator(model: model)
         self.model = model; self.desktop = desktop
         if !args.contains("--background-check") { desktop.showMain(expandPreview: true) }
-        if !demo, !args.contains("--layout-check"), model.settings.resumeOnLaunch, !model.profiles.isEmpty,
+        if !demo, !args.contains("--layout-check"), !args.contains("--camera-check"),
+           model.settings.resumeOnLaunch, !model.profiles.isEmpty,
            AVCaptureDevice.authorizationStatus(for: .video) == .authorized { model.start() }
         if args.contains("--show-companion") { desktop.showPet() }
         if args.contains("--ui-smoke") { runSmoke(model: model, desktop: desktop) }
@@ -64,27 +65,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     "focusPreserved": desktop.reminders.focusPreserved], flag: "--smoke-report=")
             }
         }
+        let cameraFixture = args.contains("--camera-check") && args.contains { $0.hasPrefix("--check-fixture=") }
         if args.contains("--camera-check") {
             guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
                 self.writeReport(["cameraCheck": "needs existing camera permission; no access requested"], flag: "--background-report=")
                 NSApplication.shared.terminate(nil); return
             }
-            model.settings.automaticReminders = false
+            model.settings.automaticReminders = cameraFixture
+            if cameraFixture { model.profiles = [:] }
+            if let option = args.first(where: { $0.hasPrefix("--check-body=") }),
+               let backend = BodyBackend(rawValue: String(option.dropFirst("--check-body=".count))) {
+                model.bodyBackend = backend
+            }
+            if let option = args.first(where: { $0.hasPrefix("--check-compute=") }),
+               let preference = ComputePreference(rawValue: String(option.dropFirst("--check-compute=".count))) {
+                model.settings.tuning.computePreference = preference
+            }
             model.start()
+            if cameraFixture { schedule(4) { model.beginCalibration() } }
         }
         if args.contains("--background-check") || args.contains("--camera-check") {
-            schedule(25) {
+            schedule(cameraFixture ? 46 : 25) {
                 let report: [String: Any] = [
-                    "input": "live camera; no camera image or raw landmarks saved",
+                    "input": cameraFixture ? "fixed image replay; no camera image saved" : "live camera; no camera image or raw landmarks saved",
                     "monitoringRunning": model.status == .running, "analyzedFrames": model.frameCount,
                     "referenceMatches": model.matchingProfile != nil, "automaticReminders": model.settings.automaticReminders,
                     "sustainedSeconds": model.settings.sustainedSeconds, "cooldownSeconds": model.settings.cooldownSeconds,
                     "analysisHz": model.analysisHz, "pipelineP95Ms": model.p95Milliseconds,
+                    "bodyBackend": model.bodyBackend.rawValue, "bodyUsesGPU": model.bodyUsesGPU,
+                    "computePreference": model.settings.tuning.computePreference.rawValue,
                     "firstVideoSeconds": model.firstVideoSeconds ?? -1,
                     "firstAnalysisSeconds": model.firstAnalysisSeconds ?? -1, "averageAppCPUPercent": model.averageAppCPU,
                     "computeCapabilities": VisionCompute.report(),
                     "monitorSummary": model.monitorSummary, "monitorDetail": model.monitorDetail ?? "",
                     "faceUsableFraction": model.faceAvailability, "shoulderUsableFraction": model.shoulderAvailability,
+                    "reminderCount": model.reminderCount, "calibrationMessage": model.calibrationMessage,
                     "judgmentSampleCounts": model.judgmentSampleCounts,
                     "presentation": desktop.presentationSnapshot]
                 self.writeReport(report, flag: "--background-report=")

@@ -80,6 +80,7 @@ final class DiagnosticModel: ObservableObject {
     private var requestedStartAt: Double?
     private var nextJawCheck: Double?
     var cameraSessionQueue: DispatchQueue { camera.sessionQueue }
+    var bodyUsesGPU: Bool { camera.bodyUsesGPU }
     var cameraSession: AVCaptureSession { camera.previewSession }
     @Published private(set) var computeSummary = "Apple Vision 自动调度"
     var facialReferenceAvailable: Bool { (monitoringBaseline ?? matchingProfile)?.facialReference != nil }
@@ -372,6 +373,7 @@ final class DiagnosticModel: ObservableObject {
         catch { profiles = previous; notice = "清除参考失败：\(error.localizedDescription)" }
     }
     private func persistProfiles() throws {
+        if diagnosticRun { return }
         guard let url = archiveURL else {
             throw NSError(domain: "PostureStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法访问本地校准目录。"])
         }

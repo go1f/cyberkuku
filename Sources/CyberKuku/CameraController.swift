@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import Vision
 import CoreImage
+import ImageIO
 import CryptoKit
 import Metal
 import PostureCore
@@ -89,9 +90,44 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var bodyCache: (timestamp: Double, count: Int, joints: [PostureCore.Joint: JointPoint])?
     private var bodyFailure = "肩部模型正在准备"
     private var retryBodyAt = 0.0
+    private var preferPoseGPU = false
+    var bodyUsesGPU: Bool {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        return bodyCache != nil && poseWorker?.usesGPU == true
+    }
     private var configuredBodySignature = ""
     private let bodyColorSpace = CGColorSpaceCreateDeviceRGB()
     private var bodyBuffer: CVPixelBuffer?
+    // Used only by the camera diagnostic. The preview session still uses its normal camera input.
+    private lazy var checkFrames: (neutral: CVPixelBuffer, tilted: CVPixelBuffer)? = {
+        let args = CommandLine.arguments
+        let prefix = "--check-fixture="
+        guard args.contains("--camera-check"), let option = args.first(where: { $0.hasPrefix(prefix) }) else { return nil }
+        let url = URL(fileURLWithPath: String(option.dropFirst(prefix.count)))
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              image.width == 1280, image.height == 720 else { fatalError("Expected a 1280×720 diagnostic fixture") }
+        func makeFrame(angle: Double) -> CVPixelBuffer {
+            var frame: CVPixelBuffer?
+            CVPixelBufferCreate(kCFAllocatorDefault, 1280, 720, kCVPixelFormatType_32BGRA,
+                                [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &frame)
+            guard let frame else { fatalError("Unable to allocate diagnostic fixture") }
+            CVPixelBufferLockBaseAddress(frame, [])
+            defer { CVPixelBufferUnlockBaseAddress(frame, []) }
+            let context = CGContext(data: CVPixelBufferGetBaseAddress(frame), width: 1280, height: 720,
+                                    bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(frame),
+                                    space: CGColorSpaceCreateDeviceRGB(),
+                                    bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)!
+            context.setFillColor(gray: 0.53, alpha: 1)
+            context.fill(CGRect(x: 0, y: 0, width: 1280, height: 720))
+            context.translateBy(x: 640, y: 360)
+            context.rotate(by: angle)
+            context.draw(image, in: CGRect(x: -640, y: -360, width: 1280, height: 720))
+            return frame
+        }
+        return (makeFrame(angle: 0), makeFrame(angle: .pi / 12))
+    }()
     private let lifecycleLock = NSLock()
     private var generation = 0
     private var desiredRunning = false
@@ -166,6 +202,10 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         selectedBackend = backend
         faceBusy = false; bodyBusy = false; bodyCache = nil
         bodyFailure = "肩部模型正在准备"; retryBodyAt = 0
+        let args = CommandLine.arguments
+        preferPoseGPU = args.contains("--camera-check")
+            ? args.contains("--check-media-pipe-gpu")
+            : tuning.computePreference == .automatic || tuning.computePreference == .gpu
         startedAt = ProcessInfo.processInfo.systemUptime; firstVideoSent = false
         configuredBodySignature = backend == .mediaPipe
             ? (PoseWorker.configuredSignature ?? "mediapipe-unavailable") : "vision\(bodyRequest.revision)"
@@ -326,7 +366,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         let (token, active, backend) = snapshot()
-        guard active, let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        guard active, let cameraBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let now = ProcessInfo.processInfo.systemUptime
         lifecycleLock.lock()
         guard generation == token, desiredRunning, capturing else { lifecycleLock.unlock(); return }
@@ -335,6 +375,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         let first = !firstVideoSent; firstVideoSent = true
         let latency = now - startedAt
         lifecycleLock.unlock()
+        let buffer = checkFrames.map { (27..<40).contains(latency) ? $0.tilted : $0.neutral } ?? cameraBuffer
         if first { DispatchQueue.main.async { [weak self] in
             guard let self, self.isCurrent(token, requireCapturing: true) else { return }
             self.onFirstVideoFrame?(latency)
@@ -370,19 +411,8 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             do {
                 var count = 0, joints: [PostureCore.Joint: JointPoint] = [:]
                 if backend == .mediaPipe {
-                    lifecycleLock.lock(); var worker = poseWorker; lifecycleLock.unlock()
-                    if worker == nil {
-                        let created = try PoseWorker()
-                        lifecycleLock.lock()
-                        let current = generation == token && desiredRunning && capturing
-                        if current { poseWorker = created }
-                        lifecycleLock.unlock()
-                        guard current else { created.cancel(); return }
-                        worker = created; try created.start()
-                    }
-                    guard let worker, isCurrent(token, requireCapturing: true) else { return }
                     let small = try reducedBodyBuffer(buffer)
-                    let poses = try worker.detect(small, timestamp: timestamp)
+                    let poses = try detectMediaPipe(small, timestamp: timestamp, token: token)
                     count = poses.count
                     if count == 1 { joints = PoseAdapter.joints(from: poses[0]) }
                 } else {
@@ -417,6 +447,40 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
             }
         }
     }
+
+    private func detectMediaPipe(_ buffer: CVPixelBuffer, timestamp: Double, token: Int) throws -> [[PoseLandmark]] {
+        do {
+            return try runPoseWorker(buffer, timestamp: timestamp, token: token)
+        } catch {
+            lifecycleLock.lock()
+            let shouldFallback = generation == token && desiredRunning && capturing && preferPoseGPU
+            let displaced = shouldFallback ? poseWorker : nil
+            if shouldFallback { preferPoseGPU = false; poseWorker = nil }
+            lifecycleLock.unlock()
+            guard shouldFallback else { throw error }
+            displaced?.cancel()
+            // Keep the same model, frame and timestamp when acceleration is unavailable.
+            return try runPoseWorker(buffer, timestamp: timestamp, token: token)
+        }
+    }
+
+    private func runPoseWorker(_ buffer: CVPixelBuffer, timestamp: Double, token: Int) throws -> [[PoseLandmark]] {
+        lifecycleLock.lock()
+        let existing = poseWorker, useGPU = preferPoseGPU
+        lifecycleLock.unlock()
+        if let existing, isCurrent(token, requireCapturing: true) {
+            return try existing.detect(buffer, timestamp: timestamp)
+        }
+        let worker = try PoseWorker(useGPU: useGPU)
+        lifecycleLock.lock()
+        let current = generation == token && desiredRunning && capturing
+        if current { poseWorker = worker }
+        lifecycleLock.unlock()
+        guard current else { worker.cancel(); throw captureError("肩部分析已暂停") }
+        try worker.start()
+        return try worker.detect(buffer, timestamp: timestamp)
+    }
+
     func reducedBodyBuffer(_ source: CVPixelBuffer) throws -> CVPixelBuffer {
         let sourceWidth = CVPixelBufferGetWidth(source), sourceHeight = CVPixelBufferGetHeight(source)
         let width = min(640, sourceWidth), height = max(2, Int(Double(sourceHeight) * Double(width) / Double(sourceWidth)) / 2 * 2)

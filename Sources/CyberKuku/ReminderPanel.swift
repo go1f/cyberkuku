@@ -321,7 +321,8 @@ private struct BannerView: View {
         } else { panel.setFrame(frame, display: true) }
     }
     private func show() {
-        guard router.workingScreen() != nil else { return }
+        // The desktop companion resolves its own display and bubble placement.
+        guard !usesBanner && presentsOnScreen || router.workingScreen() != nil else { return }
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier, key = NSApplication.shared.keyWindow
         token += 1; let current = token; lastShownAt = now()
         if !visible { panel.alphaValue = 0; content.presentation.expanded = false }
