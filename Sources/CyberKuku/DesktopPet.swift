@@ -593,7 +593,16 @@ private final class CatCompanionView: NSView {
         return image.cgImage(forProposedRect:nil,context:nil,hints:nil)
     }()
     private static func piece(_ rect: CGRect) -> CGImage? { original?.cropping(to:rect)?.copy(maskingColorComponents:[245,255,245,255,245,255]) }
-    private let catArtwork = CatCompanionView.piece(CGRect(x:220,y:40,width:540,height:910))
+    private static let catArtwork = CatCompanionView.piece(CGRect(x:220,y:40,width:540,height:910))
+    private struct BreathStrip {
+        let image: CGImage
+        let y: CGFloat
+        let curve: Double
+    }
+    private static let breathStrips: [BreathStrip] = stride(from: 570, to: 752, by: 2).compactMap { y in
+        guard let strip = catArtwork?.cropping(to: CGRect(x: 260, y: y, width: 220, height: 2)) else { return nil }
+        return BreathStrip(image: strip, y: CGFloat(y), curve: pow(sin(.pi * (Double(y - 570) / 182)), 2))
+    }
     private static let artworkScale = (PetPlacement.companionSize.height-2*8*0.6)/910
     private static let edgeDetailMagnification: CGFloat = 1.44
 
@@ -848,7 +857,7 @@ private final class CatCompanionView: NSView {
         let width = p<1 ? 0.18+0.82*abs(cos(.pi*p)) : 1
         c.translateBy(x:bounds.midX,y:bounds.midY); c.scaleBy(x:sign*width,y:1+0.025*sin(.pi*p)); c.translateBy(x:-bounds.midX,y:-bounds.midY)
         if let draw = artwork.draw { draw(bounds.insetBy(dx: 2, dy: bounds.height * 0.22)); return }
-        guard let artwork = catArtwork else { return }
+        guard let artwork = Self.catArtwork else { return }
         let center = CGPoint(x:bounds.midX,y:bounds.midY)
         drawArtwork(artwork,centeredAt:center,in:c)
         guard breathes && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
@@ -856,10 +865,10 @@ private final class CatCompanionView: NSView {
         let origin = CGPoint(x:center.x-CGFloat(artwork.width)*scale/2,y:center.y+CGFloat(artwork.height)*scale/2)
         let phase = now.truncatingRemainder(dividingBy:5)/5, t = phase<0.4 ? phase/0.4 : (1-phase)/0.6
         let breath = (1-cos(.pi*t))/2
-        for y in stride(from:570,to:752,by:2) {
-            let v = Double(y-570)/182, shift = 5*breath*pow(sin(.pi*v),2)
-            guard let strip = artwork.cropping(to:CGRect(x:260,y:y,width:220,height:2)) else { continue }
-            c.draw(strip,in:CGRect(x:origin.x+260*scale,y:origin.y-CGFloat(y+2)*scale,width:CGFloat(220+shift)*scale,height:2*scale))
+        for strip in Self.breathStrips {
+            let shift = 5 * breath * strip.curve
+            c.draw(strip.image, in: CGRect(x: origin.x + 260 * scale, y: origin.y - (strip.y + 2) * scale,
+                                           width: (220 + shift) * scale, height: 2 * scale))
         }
     }
 }

@@ -83,14 +83,6 @@ final class DiagnosticModel: ObservableObject {
     var cameraSession: AVCaptureSession { camera.previewSession }
     @Published private(set) var computeSummary = "Apple Vision 自动调度"
     var facialReferenceAvailable: Bool { (monitoringBaseline ?? matchingProfile)?.facialReference != nil }
-    private var currentOralExamples: OralPoseExamples? {
-        guard settings.oralPoseMonitoring,
-              var library = oralSamples.library(context: monitoringBaseline?.context ?? selectedContext,
-                signature: frame?.observation.cameraSignature) else { return nil }
-        library.maximumDistance = settings.tuning.normalized.oralMatchDistance
-        library.minimumMargin = settings.tuning.normalized.oralMatchMargin
-        return library
-    }
     var facialMetricsSummary: String {
         guard observationIsFresh, let f = frame?.observation.oral?.features else { return "口唇特征暂不可用" }
         return String(format: "开口比例 %.3f · 口唇高度比例 %.3f · 嘴角横移 %.3f", f.mouthOpening, f.outerLipAspect, f.mouthShift)
@@ -158,10 +150,6 @@ final class DiagnosticModel: ObservableObject {
             self.receive(packet)
         }
         camera.onFirstVideoFrame = { [weak self] seconds in self?.firstVideoSeconds = seconds }
-        tickTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.tick() }
-        }
-        if let tickTimer { RunLoop.main.add(tickTimer, forMode: .common) }
         for (name, reason) in [(NSWorkspace.willSleepNotification, MonitoringInterruption.systemSleep),
                                (NSWorkspace.screensDidSleepNotification, .displaySleep),
                                (NSWorkspace.sessionDidResignActiveNotification, .sessionInactive)] {
@@ -291,6 +279,7 @@ final class DiagnosticModel: ObservableObject {
         requestedStartAt = ProcessInfo.processInfo.systemUptime
         notice = nil
         pendingStart = true
+        startTickTimer()
         status = .starting
         settings.resumeOnLaunch = true
         applyReminderResult(reminderEngine.reset())
@@ -418,13 +407,18 @@ final class DiagnosticModel: ObservableObject {
            settings.handMouthMonitoring || settings.experimentalLipMonitoring || settings.experimentalFaceMonitoring
                 || settings.mouthShiftMonitoring || settings.oralPoseMonitoring {
             let previousConfirmed = Set(habitStates.filter(\.confirmed).map(\.kind))
+            let baseline = monitoringBaseline
+            var examples = oralSamples.preparedLibrary(context: baseline?.context ?? selectedContext,
+                                                       signature: packet.observation.cameraSignature)
+            let tuning = settings.tuning.normalized
+            examples?.maximumDistance = tuning.oralMatchDistance
+            examples?.minimumMargin = tuning.oralMatchMargin
             let result = habitEngine.observeDetailed(packet.observation, metrics: evaluated,
-                reference: oralSamples.library(context: monitoringBaseline?.context ?? selectedContext,
-                    signature: packet.observation.cameraSignature)?.reference ?? monitoringBaseline?.facialReference,
-                tuning: settings.tuning,
+                reference: examples?.reference ?? baseline?.facialReference,
+                tuning: tuning,
                 hand: settings.handMouthMonitoring, lips: settings.experimentalLipMonitoring,
                 face: settings.experimentalFaceMonitoring,
-                examples: currentOralExamples,
+                examples: settings.oralPoseMonitoring ? examples : nil,
                 mouthShift: settings.mouthShiftMonitoring)
             habitStates = result.states; habitsReliable = result.reliable
             if result.reliable {
@@ -440,7 +434,20 @@ final class DiagnosticModel: ObservableObject {
         judgmentSampleCounts[monitorSummary, default: 0] += 1
     }
 
+    private func startTickTimer() {
+        guard tickTimer == nil else { return }
+        tickTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        if let tickTimer { RunLoop.main.add(tickTimer, forMode: .common) }
+    }
     private func tick() {
+        if !hasStarted && frame == nil && collector == nil && !oralSamples.isRecording {
+            nextJawCheck = nil
+            tickTimer?.invalidate()
+            tickTimer = nil
+            return
+        }
         let now = ProcessInfo.processInfo.systemUptime
         if hasStarted, let startedAt { elapsedSeconds = now - startedAt }
         if hasStarted, elapsedSeconds > 0 { averageAppCPU = max(0, (processCPUSeconds() - cpuOrigin) / elapsedSeconds * 100) }
@@ -648,6 +655,7 @@ final class DiagnosticModel: ObservableObject {
         cancelCalibration()
         resetStats()
         isDemo = true; demoPaused = false; startedAt = ProcessInfo.processInfo.systemUptime
+        startTickTimer()
         reminderEngine.configuration = effectiveReminderConfiguration
         applyReminderResult(reminderEngine.reset())
         status = .idle

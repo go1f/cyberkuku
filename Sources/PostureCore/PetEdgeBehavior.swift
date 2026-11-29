@@ -27,14 +27,14 @@ public struct PetEdgeBehavior {
         edge = side; pose = nextPose(using: &rng); nextChange = nil; paused = true
     }
     public mutating func unfold() { edge = nil; nextChange = nil; paused = true }
-    public mutating func setPaused(_ value: Bool, at now: Double, delay: Double) {
+    public mutating func setPaused(_ value: Bool, at now: Double, delay: @autoclosure () -> Double) {
         let value = value || edge == nil
         guard value != paused else { return }
-        paused = value; nextChange = value ? nil : now + delay
+        paused = value; nextChange = value ? nil : now + delay()
     }
-    public mutating func rotate<R: RandomNumberGenerator>(at now: Double, delay: Double, using rng: inout R) -> Bool {
+    public mutating func rotate<R: RandomNumberGenerator>(at now: Double, delay: @autoclosure () -> Double, using rng: inout R) -> Bool {
         guard !paused, let nextChange, now >= nextChange else { return false }
-        pose = nextPose(using: &rng); self.nextChange = now + delay; return true
+        pose = nextPose(using: &rng); self.nextChange = now + delay(); return true
     }
     /// A six-point hysteresis band keeps slow drags from repeatedly turning the cat.
     @discardableResult public mutating func updateFacing(centerX: Double, screen: CGRect) -> Bool {

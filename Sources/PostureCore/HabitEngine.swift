@@ -64,7 +64,7 @@ public struct HabitEngine: Sendable {
     }
     public mutating func observeDetailed(_ observation: Observation, metrics: Metrics, reference: FacialReference?,
                                          tuning: MonitorTuning, hand: Bool, lips: Bool, face: Bool,
-                                         examples: OralPoseExamples? = nil, mouthShift: Bool? = nil) -> HabitResult {
+                                         examples: (any OralPoseMatching)? = nil, mouthShift: Bool? = nil) -> HabitResult {
         let timestamp = observation.timestamp, t = tuning.normalized
         let mouthShiftEnabled = mouthShift ?? face
         guard timestamp.isFinite, lastTimestamp.map({ timestamp > $0 }) ?? true else {

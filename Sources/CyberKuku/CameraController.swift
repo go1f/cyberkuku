@@ -90,6 +90,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private var bodyFailure = "肩部模型正在准备"
     private var retryBodyAt = 0.0
     private var configuredBodySignature = ""
+    private let bodyColorSpace = CGColorSpaceCreateDeviceRGB()
     private var bodyBuffer: CVPixelBuffer?
     private let lifecycleLock = NSLock()
     private var generation = 0
@@ -119,7 +120,8 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
     private let landmarksRequest = VNDetectFaceLandmarksRequest()
     private let bodyRequest = VNDetectHumanBodyPoseRequest()
     private let handRequest = VNDetectHumanHandPoseRequest()
-    private let ciContext: CIContext = {
+    // Created on the serial body queue when MediaPipe first needs to resize a frame.
+    private lazy var ciContext: CIContext = {
         if let gpu = MTLCreateSystemDefaultDevice() { return CIContext(mtlDevice: gpu, options: [.cacheIntermediates: false]) }
         return CIContext(options: [.cacheIntermediates: false])
     }()
@@ -429,7 +431,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
         }
         let image = CIImage(cvPixelBuffer: source).transformed(by: CGAffineTransform(scaleX: Double(width) / Double(sourceWidth),
                                                                                   y: Double(height) / Double(sourceHeight)))
-        ciContext.render(image, to: bodyBuffer!, bounds: CGRect(x: 0, y: 0, width: width, height: height), colorSpace: CGColorSpaceCreateDeviceRGB())
+        ciContext.render(image, to: bodyBuffer!, bounds: CGRect(x: 0, y: 0, width: width, height: height), colorSpace: bodyColorSpace)
         return bodyBuffer!
     }
     private func analyzeFace(_ buffer: CVPixelBuffer, timestamp: Double, token: Int, name: String, hash: String,
@@ -457,7 +459,7 @@ final class CameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDele
                     if detailAvailable, let detail = landmarksRequest.results?.first?.landmarks {
                         func region(_ r: VNFaceLandmarkRegion2D?) -> [Point] {
                             guard let r else { return [] }
-                            return (0..<r.pointCount).map { let p = r.normalizedPoints[$0]
+                            return r.normalizedPoints.map { p in
                                 return Point(box.x + Double(p.x) * box.width, box.y + Double(p.y) * box.height) }
                         }
                         if landmarks { points = region(detail.allPoints) }

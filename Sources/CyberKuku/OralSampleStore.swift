@@ -4,7 +4,10 @@ import PostureCore
 
 @MainActor
 final class OralSampleStore: ObservableObject {
-    @Published private(set) var libraries: [String: OralPoseExamples] = [:]
+    @Published private(set) var libraries: [String: OralPoseExamples] = [:] {
+        didSet { preparedLibraries.removeAll() }
+    }
+    private var preparedLibraries: [String: PreparedOralExamples] = [:]
     @Published private(set) var progress: Double?
     @Published private(set) var message = "先录入自然放松，再录入需要提醒的动作外观。"
     @Published var selectedAction: OralPoseAction = .jawTension
@@ -50,6 +53,13 @@ final class OralSampleStore: ObservableObject {
     func library(context: ViewingContext, signature: String?) -> OralPoseExamples? {
         guard let signature, let library = libraries[context.rawValue], library.matchesFace(signature) else { return nil }
         return library
+    }
+    func preparedLibrary(context: ViewingContext, signature: String) -> PreparedOralExamples? {
+        guard let source = library(context: context, signature: signature) else { return nil }
+        if let cached = preparedLibraries[context.rawValue] { return cached }
+        let prepared = PreparedOralExamples(source)
+        preparedLibraries[context.rawValue] = prepared
+        return prepared
     }
     func begin(context: ViewingContext, signature: String, action: OralPoseAction?, label: String,
                at now: Double = ProcessInfo.processInfo.systemUptime) {

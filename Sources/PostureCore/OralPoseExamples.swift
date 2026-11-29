@@ -40,7 +40,12 @@ public struct OralPoseMatch: Equatable, Sendable {
     public var margin: Double
     // Distance and margin are geometry comparisons, not medical probabilities or measured accuracy.
 }
-public struct OralPoseExamples: Codable, Equatable, Sendable {
+public protocol OralPoseMatching: Sendable {
+    func matchesFace(_ signature: String) -> Bool
+    func match(_ features: FacialFeatures) -> OralPoseMatch?
+}
+
+public struct OralPoseExamples: Codable, Equatable, OralPoseMatching {
     public var schemaVersion = 1
     public var cameraSignature: String
     public var neutral: [FacialFeatures]
@@ -52,6 +57,7 @@ public struct OralPoseExamples: Codable, Equatable, Sendable {
     }
     public func matchesFace(_ signature: String) -> Bool {
         guard !cameraSignature.isEmpty, !signature.isEmpty else { return false }
+        if cameraSignature == signature { return true }
         return cameraSignature.split(separator: "|").prefix(4) == signature.split(separator: "|").prefix(4)
     }
     public var hasNeutralReference: Bool { neutral.filter(\.isFinite).count >= 6 }
@@ -76,42 +82,85 @@ public struct OralPoseExamples: Codable, Equatable, Sendable {
         examples.filter { $0.action == action }.flatMap(\.samples).filter(\.isFinite).count
     }
     public func match(_ features: FacialFeatures) -> OralPoseMatch? {
-        guard schemaVersion == 1, features.isFinite, hasNeutralReference else { return nil }
-        let neutral = neutral.filter(\.isFinite)
-        let negativeDistance = neutral.compactMap { Self.distance(features, $0) }.min() ?? .infinity
-        let maxDistance = maximumDistance.isFinite ? min(2, max(0.2, maximumDistance)) : 0.85
-        let marginLimit = minimumMargin.isFinite ? min(2, max(0.1, minimumMargin)) : 0.35
-        var candidates: [(OralPoseExample, Double)] = []
-        for example in examples {
-            // A positive sample overlapping a comfortable sample cannot define a useful prototype.
-            let separated = example.samples.filter { f in
-                f.isFinite && (neutral.compactMap { Self.distance(f, $0) }.min() ?? 0) >= 0.75
-            }
-            guard separated.count >= 6, let distance = separated.compactMap({ Self.distance(features, $0) }).min() else { continue }
-            candidates.append((example, distance))
-        }
-        candidates.sort { $0.1 < $1.1 }
-        guard let best = candidates.first, best.1 <= maxDistance else { return nil }
-        let otherDistance = candidates.filter { $0.0.action != best.0.action }.map(\.1).min() ?? .infinity
-        let margin = min(negativeDistance, otherDistance) - best.1
-        guard margin >= marginLimit else { return nil }
-        return OralPoseMatch(exampleID: best.0.id, action: best.0.action, label: best.0.label,
-                             distance: best.1, margin: margin)
+        PreparedOralExamples(self).match(features)
     }
     public static func distance(_ lhs: FacialFeatures, _ rhs: FacialFeatures) -> Double? {
         guard lhs.isFinite, rhs.isFinite else { return nil }
         // Fixed physical scales make one stretched feature unable to dominate every comparison.
-        let values: [(Double?, Double?, Double)] = [
-            (lhs.outerLipAspect, rhs.outerLipAspect, 0.06), (lhs.mouthOpening, rhs.mouthOpening, 0.05),
-            (lhs.mouthShift, rhs.mouthShift, 0.045), (lhs.cornerSlope, rhs.cornerSlope, 0.06),
-            (lhs.mouthWidth, rhs.mouthWidth, 0.12), (lhs.upperLipThickness, rhs.upperLipThickness, 0.035),
-            (lhs.lowerLipThickness, rhs.lowerLipThickness, 0.035), (lhs.upperLipAsymmetry, rhs.upperLipAsymmetry, 0.04),
-            (lhs.lowerLipAsymmetry, rhs.lowerLipAsymmetry, 0.04), (lhs.innerMouthAsymmetry, rhs.innerMouthAsymmetry, 0.05)
-        ]
-        let squared = values.compactMap { a, b, scale -> Double? in
-            guard let a, let b else { return nil }; return pow((a - b) / scale, 2)
+        return distanceBetweenFinite(lhs, rhs)
+    }
+
+    fileprivate static func distanceBetweenFinite(_ lhs: FacialFeatures, _ rhs: FacialFeatures) -> Double {
+        var sum = 0.0
+        var count = 0
+        func accumulate(_ a: Double?, _ b: Double?, scale: Double) {
+            guard let a, let b else { return }
+            let d = (a - b) / scale
+            sum += d * d
+            count += 1
         }
-        guard squared.count >= 4 else { return nil }
-        return sqrt(squared.reduce(0, +) / Double(squared.count))
+        accumulate(lhs.outerLipAspect, rhs.outerLipAspect, scale: 0.06)
+        accumulate(lhs.mouthOpening, rhs.mouthOpening, scale: 0.05)
+        accumulate(lhs.mouthShift, rhs.mouthShift, scale: 0.045)
+        accumulate(lhs.cornerSlope, rhs.cornerSlope, scale: 0.06)
+        accumulate(lhs.mouthWidth, rhs.mouthWidth, scale: 0.12)
+        accumulate(lhs.upperLipThickness, rhs.upperLipThickness, scale: 0.035)
+        accumulate(lhs.lowerLipThickness, rhs.lowerLipThickness, scale: 0.035)
+        accumulate(lhs.upperLipAsymmetry, rhs.upperLipAsymmetry, scale: 0.04)
+        accumulate(lhs.lowerLipAsymmetry, rhs.lowerLipAsymmetry, scale: 0.04)
+        accumulate(lhs.innerMouthAsymmetry, rhs.innerMouthAsymmetry, scale: 0.05)
+        return sqrt(sum / Double(count))
+    }
+}
+
+// The store owns one prepared snapshot per viewing context. Thresholds apply at query time.
+public struct PreparedOralExamples: OralPoseMatching {
+    private let library: OralPoseExamples
+    public let reference: FacialReference?
+    public var maximumDistance: Double
+    public var minimumMargin: Double
+
+    public init(_ source: OralPoseExamples) {
+        reference = source.reference
+        maximumDistance = source.maximumDistance
+        minimumMargin = source.minimumMargin
+        let neutral = source.neutral.filter(\.isFinite)
+        var library = source
+        library.neutral = neutral
+        if source.schemaVersion == 1, neutral.count >= 6 {
+            library.examples = source.examples.compactMap { example in
+                var usable = example
+                usable.samples = example.samples.filter { sample in
+                    sample.isFinite && neutral.allSatisfy {
+                        OralPoseExamples.distanceBetweenFinite(sample, $0) >= 0.75
+                    }
+                }
+                return usable.samples.count >= 6 ? usable : nil
+            }
+        } else {
+            library.examples = []
+        }
+        self.library = library
+    }
+
+    public func matchesFace(_ signature: String) -> Bool { library.matchesFace(signature) }
+
+    public func match(_ features: FacialFeatures) -> OralPoseMatch? {
+        guard !library.examples.isEmpty, features.isFinite else { return nil }
+        func nearest(_ samples: [FacialFeatures]) -> Double {
+            samples.reduce(Double.infinity) { min($0, OralPoseExamples.distanceBetweenFinite(features, $1)) }
+        }
+        let maxDistance = maximumDistance.isFinite ? min(2, max(0.2, maximumDistance)) : 0.85
+        let marginLimit = minimumMargin.isFinite ? min(2, max(0.1, minimumMargin)) : 0.35
+        let candidates = library.examples.map { ($0, nearest($0.samples)) }
+        guard let best = candidates.min(by: { $0.1 < $1.1 }), best.1 <= maxDistance else { return nil }
+        var competing = nearest(library.neutral)
+        for (example, distance) in candidates where example.action != best.0.action {
+            competing = min(competing, distance)
+        }
+        let margin = competing - best.1
+        guard margin >= marginLimit else { return nil }
+        return OralPoseMatch(exampleID: best.0.id, action: best.0.action, label: best.0.label,
+                             distance: best.1, margin: margin)
     }
 }

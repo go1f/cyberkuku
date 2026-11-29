@@ -122,13 +122,18 @@ final class PoseWorker {
         let header: [String: Any] = ["width": width, "height": height, "rowBytes": rowBytes, "timestampMS": timestampMS]
         var request = try JSONSerialization.data(withJSONObject: header)
         request.append(10)
-        CVPixelBufferLockBaseAddress(buffer, .readOnly)
-        guard let address = CVPixelBufferGetBaseAddress(buffer) else {
-            CVPixelBufferUnlockBaseAddress(buffer, .readOnly); throw workerError("无法读取帧缓冲区。")
+        // The body queue is the sole writer. Keep the pixel storage borrowed only
+        // during the synchronous pipe write, then unlock before waiting for inference.
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
+            throw workerError("无法读取帧缓冲区。")
         }
-        request.append(Data(bytes: address, count: rowBytes * height))
-        CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
-        try input.fileHandleForWriting.write(contentsOf: request)
+        do {
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            guard let address = CVPixelBufferGetBaseAddress(buffer) else { throw workerError("无法读取帧缓冲区。") }
+            try input.fileHandleForWriting.write(contentsOf: request)
+            let pixels = Data(bytesNoCopy: address, count: rowBytes * height, deallocator: .none)
+            try input.fileHandleForWriting.write(contentsOf: pixels)
+        }
         struct Response: Decodable { let timestampMS: Int64?; let poses: [[PoseLandmark]]?; let error: String? }
         let response = try JSONDecoder().decode(Response.self, from: inbox.next(timeout: 2))
         if let error = response.error { throw workerError(error) }

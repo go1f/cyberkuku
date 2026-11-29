@@ -85,14 +85,28 @@ import PostureCore
                         }.frame(width: 880, height: 495)
                         let renderer = ImageRenderer(content: review)
                         guard let data = renderer.nsImage?.tiffRepresentation,
-                              let bitmap = NSBitmapImageRep(data: data),
+                              let bitmap = NSBitmapImageRep(data: data), let pixels = bitmap.bitmapData,
                               let png = bitmap.representation(using: .png, properties: [:]) else {
                             throw CocoaError(.fileWriteUnknown)
                         }
-                        if name == "reminder-type.png" { firstLayout = png }
-                        if name == "reminder-type-alternate.png" { precondition(png != firstLayout) }
+                        // PNG metadata can change between identical renders. Compare only pixel rows.
+                        var raster = Data()
+                        let rowLength = (bitmap.pixelsWide * bitmap.bitsPerPixel + 7) / 8
+                        for y in 0..<bitmap.pixelsHigh {
+                            raster.append(pixels.advanced(by: y * bitmap.bytesPerRow), count: rowLength)
+                        }
+                        if name == "reminder-type.png" { firstLayout = raster }
+                        // Core Graphics can round antialiased edges one channel level apart.
+                        func repeatsFirstLayout() -> Bool {
+                            guard let firstLayout, raster.count == firstLayout.count else { return false }
+                            return zip(raster, firstLayout).allSatisfy { abs(Int($0) - Int($1)) <= 1 }
+                        }
+                        if name == "reminder-type-alternate.png" { precondition(!repeatsFirstLayout()) }
                         if name == "reminder-type-repeated.png" {
-                            precondition(png == firstLayout)
+                            guard repeatsFirstLayout() else {
+                                try png.write(to: folder.appendingPathComponent(name))
+                                throw UpdateFailure.process("Repeated reminder layout rendered different pixels")
+                            }
                             continue
                         }
                         try png.write(to: folder.appendingPathComponent(name))
