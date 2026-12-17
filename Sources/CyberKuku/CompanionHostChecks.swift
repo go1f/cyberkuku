@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 @MainActor
 enum CompanionHostChecks {
@@ -165,6 +166,12 @@ enum CompanionHostChecks {
         trace.observe(task, at: 106)
         try require(trace.items == [task, browser])
         try require(HUDRehearsal.frame(12).first == HUDRehearsal.ready && HUDRehearsal.frame(24).isEmpty)
+        let screen = CGRect(x: -1440, y: 112, width: 1440, height: 873)
+        for left in [true, false] {
+            let rect = CGRect(origin: HUDLayout.origin(in: screen, left: left), size: HUDLayout.size)
+            try require(abs(rect.midY - screen.midY) <= 0.5)
+            try require(left ? rect.minX == screen.minX + 24 : rect.maxX == screen.maxX - 24)
+        }
         let hud = KukuHUD()
         hud.start()
         hud.toggleDemo()
@@ -172,8 +179,18 @@ enum CompanionHostChecks {
         hud.stop()
         try require(!hud.panel.isVisible)
         if let path = ProcessInfo.processInfo.environment["CYBERKUKU_HUD_RENDER"] {
-            try NativeViewRender.png(HUDView(items: HUDRehearsal.frame(8), demo: true),
-                                     size: CGSize(width: 280, height: 180), to: URL(fileURLWithPath: path))
+            let preview = HUDView(items: HUDRehearsal.frame(8), demo: true)
+            try NativeViewRender.png(preview, size: HUDLayout.size, to: URL(fileURLWithPath: path))
+            let pair = HStack(spacing: 0) {
+                ForEach([ColorScheme.light, .dark], id: \.self) { scheme in
+                    preview.padding(24)
+                        .background(LinearGradient(colors: scheme == .dark ? [.black, .gray] : [.white, Color(white: 0.82)],
+                                                   startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .environment(\.colorScheme, scheme)
+                }
+            }
+            let size = CGSize(width: (HUDLayout.size.width + 48) * 2, height: HUDLayout.size.height + 48)
+            try NativeViewRender.png(pair, size: size, to: URL(fileURLWithPath: path + ".pair.png"))
         }
     }
 }

@@ -21,7 +21,7 @@ private actor WindowReader {
 final class KukuHUD: ObservableObject {
     static var registration: ExtensionRegistration {
         ExtensionRegistration(id: "kuku-hud", title: "Kuku-HUD",
-            detail: "在桌面一角保留切换前的工作线索。仅在本机临时显示。",
+            detail: "在桌面侧边保留切换前的工作线索。仅在本机临时显示。",
             symbol: "puzzlepiece.extension") { _ in
                 let hud = KukuHUD()
                 hud.start()
@@ -34,7 +34,7 @@ final class KukuHUD: ObservableObject {
     private var demoStart: Double?
     private var loop: Task<Void, Never>?
     private let view = NSHostingView(rootView: HUDView(items: []))
-    let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 280, height: 180),
+    let panel = NSPanel(contentRect: NSRect(origin: .zero, size: HUDLayout.size),
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     @Published private(set) var demo = false
     @Published private(set) var trusted = false
@@ -47,6 +47,7 @@ final class KukuHUD: ObservableObject {
     @Published var left = UserDefaults.standard.bool(forKey: "hud.left") {
         didSet {
             UserDefaults.standard.set(left, forKey: "hud.left")
+            view.rootView.left = left
             place()
         }
     }
@@ -84,7 +85,7 @@ final class KukuHUD: ObservableObject {
 
     private func place() {
         guard let area = NSScreen.screens.first?.visibleFrame else { return }
-        let origin = NSPoint(x: left ? area.minX + 24 : area.maxX - 292, y: area.maxY - 204)
+        let origin = HUDLayout.origin(in: area, left: left)
         if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
     }
 
@@ -132,7 +133,7 @@ final class KukuHUD: ObservableObject {
     private func display(_ items: [FocusItem], opacity: CGFloat) {
         guard !items.isEmpty else { panel.orderOut(nil); return }
         if view.rootView.items != items || view.rootView.demo != demo {
-            view.rootView = HUDView(items: items, demo: demo)
+            view.rootView = HUDView(items: items, demo: demo, left: left)
         }
         place()
         if panel.alphaValue != opacity {
@@ -151,8 +152,8 @@ private struct HUDSettings: View {
         SettingsForm {
             Section("桌面浮层") {
                 Picker("位置", selection: $hud.left) {
-                    Text("左上角").tag(true)
-                    Text("右上角").tag(false)
+                    Text("左侧中部").tag(true)
+                    Text("右侧中部").tag(false)
                 }
                 Toggle("显示窗口标题", isOn: $hud.titles)
                 if hud.titles && !hud.trusted {
