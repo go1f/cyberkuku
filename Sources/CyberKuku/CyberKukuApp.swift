@@ -15,7 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let diagnostics = ["--demo", "--ui-smoke", "--camera-check", "--background-check", "--layout-check"]
         if !args.contains(where: diagnostics.contains) {
             PostureExtension.carryForwardInstallation()
-            let host = CompanionHost(registrations: [PostureExtension.registration])
+            let host = CompanionHost(registrations: [PostureExtension.registration, KukuHUD.registration])
             self.host = host
             if args.contains("--update-qa") { host.showUpdateSettings() }
             if args.contains("--show-companion") { host.appearance.pet?.showByUser() }

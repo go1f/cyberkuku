@@ -1,6 +1,7 @@
 {
   "schema": 1,
   "extensions": [
-    { "id": "posture", "apiVersion": 1 }
+    { "id": "posture", "apiVersion": 1 },
+    { "id": "kuku-hud", "apiVersion": 1 }
   ]
 }

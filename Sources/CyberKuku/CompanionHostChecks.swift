@@ -28,6 +28,7 @@ enum CompanionHostChecks {
     }
 
     private static func check() async throws {
+        try checkHUD()
         let suite = "cyberkuku.check." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -141,5 +142,38 @@ enum CompanionHostChecks {
         restored.extensions.setEnabled(false, for: boat.id)
         try require(restored.availableArtwork.map(\.id) == ["cat"] && restored.appearance.selectedID == "cat")
         restored.shutdown()
+    }
+
+    private static func checkHUD() throws {
+        var trace = FocusTrace()
+        let task = FocusItem("DSH", "评审")
+        let chat = FocusItem("飞书")
+        let editor = FocusItem("编辑器")
+        trace.observe(task, at: 0)
+        trace.observe(chat, at: 18)
+        trace.observe(editor, at: 19)
+        try require(trace.items == [task])
+        trace.observe(editor, at: 21)
+        trace.observe(chat, at: 22)
+        trace.observe(chat, at: 24)
+        try require(trace.items == [chat, task, editor])
+        let browser = FocusItem("Safari")
+        trace.observe(browser, at: 100)
+        trace.observe(browser, at: 102)
+        try require(trace.items == [browser, task, chat])
+        trace.observe(task, at: 104)
+        trace.observe(task, at: 106)
+        try require(trace.items == [task, browser])
+        try require(HUDRehearsal.frame(12).first == HUDRehearsal.ready && HUDRehearsal.frame(24).isEmpty)
+        let hud = KukuHUD()
+        hud.start()
+        hud.toggleDemo()
+        try require(hud.panel.isVisible && hud.panel.ignoresMouseEvents && !hud.panel.isKeyWindow)
+        hud.stop()
+        try require(!hud.panel.isVisible)
+        if let path = ProcessInfo.processInfo.environment["CYBERKUKU_HUD_RENDER"] {
+            try NativeViewRender.png(HUDView(items: HUDRehearsal.frame(8), demo: true),
+                                     size: CGSize(width: 280, height: 180), to: URL(fileURLWithPath: path))
+        }
     }
 }
