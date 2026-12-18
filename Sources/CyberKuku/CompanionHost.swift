@@ -64,6 +64,7 @@ final class CompanionHost: NSObject, ObservableObject {
         extensions.openSettings = { [weak self] id in self?.showExtensionSettings(id) }
         extensions.onChange = { [weak self] id, enabled in self?.extensionsChanged(id, enabled: enabled) }
         appearance.activate()
+        extensions.companion = appearance.pet
         extensions.restore()
         if presentsOnScreen {
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)

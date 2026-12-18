@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import PostureCore
 
 @MainActor
 enum CompanionHostChecks {
@@ -193,22 +194,74 @@ enum CompanionHostChecks {
             try require(left ? rect.minX == screen.minX : rect.maxX == screen.maxX)
             try require(abs(rect.height / screen.height - 0.804) < 0.002)
         }
-        let hud = KukuHUD()
+        try require(Interjection.lines("头向左扶正") == ["头向左","扶正"])
+        try require(Interjection.lines("放松下颌") == ["放松","下颌"])
+        for phase: OrbitPhase in [.open, .edge, .quiet] {
+            let l = CompanionPerch(phase: phase, left: true, speaking: false)
+            let r = CompanionPerch(phase: phase, left: false, speaking: false)
+            try require(l.center.x + r.center.x == HUDLayout.size.width)
+            try require(l.center.y == r.center.y)
+            try require(screen.contains(l.position(in: HUDLayout.frame(in: screen, left: true))))
+        }
+        let suite = "CyberKuku.Orbit.Check." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let pet = DesktopPetController(defaults: defaults, presentsOnScreen: false, coveredDisplays: { [] })
+        pet.setEnabled(true)
+        defer { pet.shutdown() }
+        let hud = KukuHUD(companion: pet)
         hud.start()
         hud.toggleDemo()
         try require(hud.panel.isVisible && hud.panel.ignoresMouseEvents && !hud.panel.isKeyWindow)
+        pet.present([], text: "双肩放平")
+        try require(hud.message == "双肩放平" && pet.visibleReminderMessages == ["双肩放平"])
+        pet.present([], text: "双肩放平")
+        try require(hud.message == "双肩放平")
+        pet.hideBubbles()
+        try require(hud.message == nil)
+        pet.present([], text: "放松下颌")
+        try require(hud.message == nil && pet.visibleReminderMessages == ["放松下颌"])
         hud.stop()
         try require(!hud.panel.isVisible)
+        pet.present([], text: "头向左扶正")
+        try require(hud.message == nil && !hud.panel.isVisible)
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            for name in ["0","1","2","3","0r","1r","2r","3r","Nebula"] {
+                try require(Bundle.main.url(forResource:name,withExtension:"png",subdirectory:"Planets") != nil,
+                            "Missing orbital texture: \(name)")
+            }
+        }
         if let path = ProcessInfo.processInfo.environment["CYBERKUKU_HUD_RENDER"] {
             let preview = HUDView(items: HUDRehearsal.frame(8), demo: true)
             try NativeViewRender.png(preview, size: HUDLayout.size, to: URL(fileURLWithPath: path))
             let desktop = CGRect(x: 0, y: 0, width: 1280, height: 800)
             let frame = HUDLayout.frame(in: desktop, left: false)
-            let full = HUDView(items: HUDRehearsal.frame(8), demo: true, canvas: frame.size)
-                .environment(\.colorScheme, .light)
-                .position(x: frame.midX, y: desktop.height - frame.midY)
-                .frame(width: desktop.width, height: desktop.height)
-            try NativeViewRender.png(full, size: desktop.size, to: URL(fileURLWithPath: path + ".full.png"))
+            // Composite the real AppKit companion only for offscreen review.
+            // Production always uses its interactive panel, never an image in HUDView.
+            for (suffix, line, scheme): (String, String?, ColorScheme) in [
+                ("full",nil,.light), ("comic","双肩放平",.light), ("night",nil,.dark),
+                ("turn","头向右扶正",.dark)
+            ] {
+                let perch = CompanionPerch(phase: .open, left: false, speaking: line != nil)
+                let scale = frame.height / HUDLayout.size.height * perch.scale
+                let center = perch.position(in: frame)
+                let petSize = PetPlacement.companionSize.applying(.init(scaleX: scale, y: scale))
+                let cat = CatCompanionView(frame: CGRect(origin: .zero, size: petSize))
+                cat.face(true, animated: false)
+                let image = NSImage(size: petSize, flipped: false) { _ in
+                    cat.draw(cat.bounds)
+                    return true
+                }
+                let full = ZStack {
+                    HUDView(items: HUDRehearsal.frame(8), demo: true, canvas: frame.size,
+                            interruption: line, perched: true)
+                        .environment(\.colorScheme, scheme)
+                        .position(x: frame.midX, y: desktop.height - frame.midY)
+                    Image(nsImage: image).resizable().frame(width: petSize.width,height: petSize.height)
+                        .position(x: center.x, y: desktop.height - center.y)
+                }
+                try NativeViewRender.png(full, size: desktop.size, to: URL(fileURLWithPath: path + "." + suffix + ".png"))
+            }
             let pair = HStack(spacing: 0) {
                 ForEach([ColorScheme.light, .dark], id: \.self) { scheme in
                     preview.padding(24)

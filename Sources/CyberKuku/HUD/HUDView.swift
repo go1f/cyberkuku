@@ -16,12 +16,42 @@ enum HUDLayout {
 
 enum OrbitPhase { case open, edge, quiet }
 
+struct CompanionPerch {
+    let center: CGPoint
+    let scale: CGFloat
+
+    init(phase: OrbitPhase, left: Bool, speaking: Bool, task: Int = 0) {
+        let point: CGPoint
+        if speaking {
+            point = CGPoint(x:457, y:438)
+            scale = 1.22
+        } else {
+            switch phase {
+            case .open:
+                let rise: [CGFloat] = [0, 32, -26, 49]
+                point = CGPoint(x:511,y:212-rise[task % 4])
+                scale = 1.1
+            case .edge: point = CGPoint(x:522,y:396); scale = 0.83
+            case .quiet: point = CGPoint(x:551,y:361); scale = 0.72
+            }
+        }
+        center = CGPoint(x: left ? HUDLayout.size.width-point.x : point.x, y: point.y)
+    }
+
+    func position(in frame: CGRect) -> CGPoint {
+        CGPoint(x: frame.minX + center.x * frame.width / HUDLayout.size.width,
+                y: frame.maxY - center.y * frame.height / HUDLayout.size.height)
+    }
+}
+
 struct HUDView: View {
     let items: [OrbitTask]
     var demo = false
     var left = false
     var phase = OrbitPhase.open
     var canvas = HUDLayout.size
+    var interruption: String?
+    var perched = false
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.colorScheme) private var scheme
     private var paper: Color { scheme == .dark ? Color(red: 0.09, green: 0.16, blue: 0.15) : Color(red: 1, green: 0.98, blue: 0.91) }
@@ -36,19 +66,13 @@ struct HUDView: View {
         let slot = task.candidate ? 3 : index
         let angle = [-0.115,0.50,1.10,-1.02][slot]
         let tint = colors[task.id % colors.count]
-        let width: CGFloat = open ? (active ? 348 : 254) : 204
-        let diameter: CGFloat = quiet ? (active ? 10 : 6) : (active ? (open ? 44 : 19) : (open ? 21 : 12))
-        let offset = diameter / 2 + (open ? (active ? 26 : 15) : 11) + width / 2
+        let width: CGFloat = open ? (active ? 331 : 254) : 204
+        let diameter: CGFloat = quiet ? (active ? 10 : 6) : (active ? (open ? 61 : 22) : (open ? 30 : 15))
+        let offset = diameter / 2 + (open ? (active ? 32 : 14) : 11) + width / 2
         return ZStack {
-            Marble(id:task.id,diameter:diameter)
-                .opacity(task.candidate ? 0.12 : 1)
-                .shadow(radius: 2, y: 2)
-                .overlay {
-                    if active || task.candidate {
-                        Circle().inset(by: open ? -8 : -4)
-                            .stroke(tint, style: StrokeStyle(lineWidth: 1.6, dash: task.candidate ? [3,4] : []))
-                    }
-                }
+            Planet(id: task.id, diameter: diameter, active: active && open)
+                .opacity(task.candidate ? 0.54 : 1)
+                .shadow(color: .black.opacity(0.28), radius: open ? 4 : 1, y: open ? 3 : 1)
             VStack(alignment: left ? .trailing : .leading, spacing: active && open ? 14 : 7) {
                 Text(task.name + (task.candidate ? "？" : ""))
                     .font(.system(size: open ? (active ? 50 : 25) : (active ? 19 : 16), weight: active ? .heavy : .semibold))
@@ -85,31 +109,40 @@ struct HUDView: View {
         .modifier(OrbitPosition(angle:angle,fold:open ? 0 : 1,rest:quiet ? 1 : 0,left:left))
     }
 
-    var body: some View {
+    private var orbit: some View {
         ZStack {
             if open {
-                OrbitArt(active: colors[(items.first?.id ?? 0) % 4])
+                OrbitArt(active: colors[(items.first?.id ?? 0) % 4], moving: interruption == nil)
                     .scaleEffect(x: left ? -1 : 1, y: 1)
             }
             ForEach(items) { task in
                 node(task, index: items.firstIndex(of: task) ?? 0)
             }
-            if open, let image = CatCompanionView.catArtwork {
-                Capsule().fill(ink.opacity(0.82)).frame(width:83,height:2).position(x:left ? 79 : 511,y:264)
-                Image(decorative: image, scale: 1).resizable().scaledToFit()
-                    .frame(width: 62, height: 105).scaleEffect(x: left ? 1 : -1)
-                    .position(x: left ? 79 : 511, y: 212)
-                if items.first?.resumed == true {
-                    Text(demo ? "财务回啦！" : "接着来？").font(.headline).padding(12)
-                        .background(paper, in: Capsule()).foregroundStyle(ink)
-                        .position(x: left ? 92 : 498, y: 114)
-                }
+            if open && perched && interruption == nil {
+                let perch = CompanionPerch(phase: phase, left: left, speaking: false, task: items.first?.id ?? 0)
+                Capsule().fill(LinearGradient(colors:[.clear,ink.opacity(0.78),.clear],
+                                               startPoint:.leading,endPoint:.trailing))
+                    .frame(width: 101,height: 2).position(x: perch.center.x, y: perch.center.y + 52)
+            }
+        }
+        .blur(radius: interruption == nil ? 0 : 4.5)
+        .opacity(interruption == nil ? 1 : 0.46)
+    }
+
+    var body: some View {
+        ZStack {
+            orbit
+            if let interruption {
+                Interjection(message: interruption, context: items.first?.name ?? "", left: left)
+                    .transition(reduced ? .opacity : .scale(scale: 0.13, anchor: UnitPoint(x: left ? 0.22 : 0.78, y: 0.76)).combined(with: .opacity))
             }
             if demo { Text("演示").font(.caption).foregroundStyle(ink).padding(5).background(paper, in: Capsule()).position(x: left ? 42 : 548, y: 511) }
         }
         .frame(width: HUDLayout.size.width, height: HUDLayout.size.height)
         .animation(reduced ? nil : .easeInOut(duration: 0.86), value: items)
         .animation(reduced ? nil : .easeInOut(duration: 0.655), value: phase)
+        .animation(reduced ? nil : (interruption == nil ? .easeOut(duration: 0.24) :
+                       .spring(response: 0.38, dampingFraction: 0.71).delay(0.13)), value: interruption)
         .scaleEffect(min(canvas.width / HUDLayout.size.width, canvas.height / HUDLayout.size.height))
         .frame(width: canvas.width, height: canvas.height)
         .allowsHitTesting(false)

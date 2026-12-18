@@ -247,12 +247,7 @@ private struct MonitorVideoPane: View {
 
 
 struct PreviewReminderEffect: View {
-    static let comicFontRegistered: Bool = {
-        guard let url = Bundle.main.url(forResource: "ZCOOLKuaiLe-Regular", withExtension: "ttf", subdirectory: "Fonts")
-        else { return false }
-        return CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
-            || NSFont(name: "ZCOOLKuaiLe-Regular", size: 20) != nil
-    }()
+    static let comicFontRegistered = CompanionLettering.comicFontRegistered
 
     static func actionWords(for message: String, layoutSeed: UInt64) -> [String] {
         switch message {

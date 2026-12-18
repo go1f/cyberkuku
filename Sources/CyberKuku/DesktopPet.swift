@@ -13,6 +13,22 @@ struct PetMenuPresentation: Equatable {
     var onDismiss: () -> Void = {}
     var onOpenMonitor: () -> Void = {}
     var onVisibilityChanged: () -> Void = {}
+    var onReminderChanged: ([String]) -> Void = { _ in }
+    var onHUDInterrupted: () -> Void = {}
+    private(set) var visibleReminderMessages: [String] = []
+    private var hudBubbleSuppressed = false
+    // The same panel flies to the orbit. Its temporary frame never becomes
+    // the saved desktop placement, even when the user changes Spaces mid-flight.
+    private struct Flight {
+        let from: CGRect
+        let to: CGRect
+        let began: Double
+        let duration: Double
+        let emphasis: Bool
+    }
+    private var hudHome: CGRect?
+    private var hudTarget: CGRect?
+    private var hudFlight: Flight?
     private let cat = PassivePanel(contentRect:NSRect(origin:.zero,size:PetPlacement.companionSize),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
     private var bubbles: [String:(PassivePanel,ComicBubbleView)] = [:]
     private var order: [String] = []
@@ -50,6 +66,7 @@ struct PetMenuPresentation: Equatable {
     private let defaults: UserDefaults
     private let presentsOnScreen: Bool
     private let displayCoverage: @MainActor () -> Set<CGDirectDisplayID>
+    private var coveredDisplays = Set<CGDirectDisplayID>()
     private var lastMenuPresentation: PetMenuPresentation?
     private let router = DisplayRouter()
     private var screenObserver: NSObjectProtocol?
@@ -84,6 +101,7 @@ struct PetMenuPresentation: Equatable {
         cat.contentView = catView
         screenObserver = NotificationCenter.default.addObserver(forName:NSApplication.didChangeScreenParametersNotification,object:nil,queue:.main) { [weak self] _ in
             MainActor.assumeIsolated { guard let self else { return }
+                self.interruptHUD()
                 self.refreshEnvironment()
                 if !self.dragging && self.fullScreenReturn == nil { self.cancelHoverPeek(); self.restore() }
                 self.refreshEnvironment(); self.layout() }
@@ -160,6 +178,7 @@ struct PetMenuPresentation: Equatable {
     func setEnabled(_ value: Bool) {
         guard enabled != value || !placed else { return }
         enabled = value; catView.breathes = value
+        if !enabled { interruptHUD() }
         refreshVisibility()
     }
     private func refreshVisibility() {
@@ -183,6 +202,7 @@ struct PetMenuPresentation: Equatable {
         shutdownWindows(); publishState()
     }
     func showByUser() {
+        interruptHUD()
         hidden = false; manuallyShown = true
         defaults.set(false,forKey:"desktopPet.hidden"); defaults.set(true,forKey:"desktopPet.manuallyShown")
         guard sessionBlockers.isEmpty else { publishState(); return }
@@ -210,8 +230,15 @@ struct PetMenuPresentation: Equatable {
         environmentTimer = Timer.scheduledTimer(withTimeInterval:1,repeats:true) { [weak self] _ in MainActor.assumeIsolated { self?.refreshEnvironment() } }
     }
     private func refreshEnvironment() {
-        guard allowsDisplay, let screen = screenForCat() else { return }
-        let value = displayCoverage().contains(PetFullscreenMonitor.displayID(screen))
+        guard allowsDisplay else { return }
+        // Refresh on Space / app changes and the existing 1 Hz environment timer.
+        // The HUD animation and repeated samples must not query WindowServer.
+        coveredDisplays = displayCoverage()
+        if let home = hudHome, flightBlocked(home: home, destination: hudTarget ?? home) {
+            interruptHUD()
+        }
+        guard let screen = screenForCat() else { return }
+        let value = hudHome == nil && coveredDisplays.contains(PetFullscreenMonitor.displayID(screen))
         applySuppression(value)
         if reduced { if suppressed && !fullScreenPinned && !hoverPeeking && !peekReturning { settleFullScreenCompact() } else { catView.finishAnimations() } }
         if !suppressed || fullScreenPinned || hoverPeeking { catView.synchronizePointer() }
@@ -224,6 +251,7 @@ struct PetMenuPresentation: Equatable {
         updateRotation(); ensureTimer(); publishState()
     }
     private func collectForFullScreen() {
+        interruptHUD()
         guard let screen = screenForCat() else { return }
         cancelHoverPeek(); cancelInteractions(); catView.finishAnimations()
         fullScreenReturn = FullScreenReturn(frame:cat.frame,expanded:expandedFrame,anchor:foldedAnchor,behavior:behavior,display:PetFullscreenMonitor.displayID(screen))
@@ -296,7 +324,7 @@ struct PetMenuPresentation: Equatable {
     private func ensureTimer() {
         ensureProximityTimer()
         guard allowsDisplay && (suppressed && !fullScreenPinned ? (edgeTravel != nil || catView.isAnimating) : (enabled || catView.isAnimating)) else { timer?.invalidate(); timer = nil; return }
-        let rate = catView.isAnimating || edgeTravel != nil ? 60.0 : 15.0
+        let rate = catView.isAnimating || edgeTravel != nil || hudFlight != nil ? 60.0 : 15.0
         guard timer == nil || timerRate != rate else { return }
         timer?.invalidate(); timerRate = rate
         timer = Timer.scheduledTimer(withTimeInterval:1/rate,repeats:true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
@@ -304,6 +332,7 @@ struct PetMenuPresentation: Equatable {
     }
     private func tick() {
         let now = ProcessInfo.processInfo.systemUptime
+        advanceFlight(at: now)
         advanceEdgeTravel()
         updateRotation()
         if behavior.rotate(at:now,delay:Double.random(in:30...60),using:&rng) {
@@ -346,6 +375,26 @@ struct PetMenuPresentation: Equatable {
                 bubbles[id] = (panel,view); order.append(id); added += 1
             }
         }
+        let messages = items.compactMap { !$0.2 && !$0.3 ? $0.1 : nil }
+        publishReminders(messages)
+        showBubblesIfNeeded()
+    }
+    private func publishReminders(_ messages: [String]) {
+        guard visibleReminderMessages != messages else { return }
+        visibleReminderMessages = messages
+        onReminderChanged(messages)
+    }
+    func setHUDBubbleSuppressed(_ value: Bool) {
+        guard hudBubbleSuppressed != value else { return }
+        hudBubbleSuppressed = value
+        if value {
+            for (panel,_) in bubbles.values { panel.orderOut(nil) }
+        } else {
+            showBubblesIfNeeded()
+        }
+    }
+    private func showBubblesIfNeeded() {
+        guard !hudBubbleSuppressed, !bubbles.isEmpty, allowsDisplay, !dragging else { return }
         layout()
         for (panel,_) in bubbles.values where presentsOnScreen && !panel.isVisible { panel.orderFrontRegardless() }
     }
@@ -355,6 +404,7 @@ struct PetMenuPresentation: Equatable {
     private func clearBubbleWindows() {
         for (panel,_) in bubbles.values { panel.orderOut(nil) }
         bubbles.removeAll(); stableFrames = [:]; order = []
+        publishReminders([])
     }
     func hideBubbles() { clearBubbleWindows(); lastMessages = []; lastText = ""; lastPresentation = -.infinity }
     func shutdown() { enabled = false; manuallyShown = false; shutdownWindows() }
@@ -368,6 +418,7 @@ struct PetMenuPresentation: Equatable {
         catView.edgeHint = nil; catView.cancelInteraction()
     }
     private func shutdownWindows() {
+        interruptHUD()
         cancelHoverPeek(); cancelInteractions(); catView.finishAnimations()
         if suppressed && !fullScreenPinned && !hoverPeeking && !peekReturning { settleFullScreenCompact() }
         timer?.invalidate(); timer = nil; environmentTimer?.invalidate(); environmentTimer = nil; proximityTimer?.invalidate(); proximityTimer = nil
@@ -437,10 +488,108 @@ struct PetMenuPresentation: Equatable {
         catView.face(behavior.updateFacing(centerX:cat.frame.midX,screen:screen.frame),animated:!reduced)
         ensureTimer()
     }
+
+    /// A nil center releases the perch. Repeated samples do not restart a flight.
+    @discardableResult
+    func followHUD(center: CGPoint?, left: Bool, emphasis: Bool, scale: CGFloat = 1) -> Bool {
+        guard let center else {
+            guard let home = hudHome, hudTarget != nil else { return false }
+            hudTarget = nil
+            catView.face(behavior.mirrored, animated: !reduced)
+            fly(to: home, emphasis: false)
+            return false
+        }
+        guard enabled, allowsDisplay, placed, !suppressed, behavior.edge == nil,
+              !dragging, !catView.isPressed, !catView.hasPendingClick,
+              let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) else { return false }
+        let factor = min(3, max(0.55, scale))
+        let size = PetPlacement.companionSize
+        let frame = CGRect(x: center.x - size.width * factor / 2, y: center.y - size.height * factor / 2,
+                           width: size.width * factor, height: size.height * factor)
+        let target = PetPlacement.clamp(frame, to: screen.visibleFrame)
+        guard target != hudTarget else { return true }
+        guard !flightBlocked(home: hudHome ?? cat.frame, destination: target) else { return false }
+        if hudHome == nil { hudHome = cat.frame }
+        hudTarget = target
+        catView.face(!left, animated: !reduced)
+        fly(to: target, emphasis: emphasis)
+        return true
+    }
+
+    // During a move between displays, evaluate the endpoints, not an intermediate screen.
+    private func flightBlocked(home: CGRect, destination: CGRect) -> Bool {
+        !coveredDisplays.isEmpty && NSScreen.screens.contains { screen in
+            coveredDisplays.contains(PetFullscreenMonitor.displayID(screen)) &&
+            (screen.frame.intersects(home) || screen.frame.intersects(destination))
+        }
+    }
+
+    private func fly(to target: CGRect, emphasis: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        hudFlight = Flight(from: cat.frame, to: target, began: now, duration: emphasis ? 0.36 : 0.54, emphasis: emphasis)
+        if reduced || target == cat.frame { advanceFlight(at: .infinity) }
+        ensureTimer()
+    }
+
+    private func advanceFlight(at now: Double) {
+        guard let flight = hudFlight, !catView.isPressed else { return }
+        let p = reduced ? 1 : min(1, max(0, (now - flight.began) / flight.duration))
+        let t = p * p * (3 - 2 * p)
+        if p >= 1 {
+            hudFlight = nil
+            if hudTarget == nil { hudHome = nil }
+            setFlightFrame(flight.to)
+            return
+        }
+        let start = flight.from, end = flight.to
+        let distance = hypot(end.midX - start.midX, end.midY - start.midY)
+        let lift = sin(.pi * t) * min(42, distance * 0.16)
+        // A small overshoot makes the cat lean in as its line appears.
+        let pop = flight.emphasis ? 1 + 0.13 * sin(.pi * t) * t : 1
+        let w = (start.width + (end.width - start.width) * t) * pop
+        let h = (start.height + (end.height - start.height) * t) * pop
+        setFlightFrame(CGRect(x: start.midX + (end.midX - start.midX) * t - w / 2,
+                              y: start.midY + (end.midY - start.midY) * t + lift - h / 2,
+                              width: w, height: h))
+    }
+
+    private func setFlightFrame(_ frame: CGRect) {
+        catView.inFlight = hudFlight != nil
+        if frame.size == cat.frame.size {
+            cat.setFrameOrigin(frame.origin)
+        } else {
+            catView.needsDisplay = true
+            cat.setFrame(frame, display: true)
+        }
+        if !hudBubbleSuppressed && !bubbles.isEmpty { layout() }
+    }
+
+    private func interruptHUD(dragged: Bool = false) {
+        guard let home = hudHome else { return }
+        hudHome = nil
+        hudFlight = nil
+        hudTarget = nil
+        if dragged {
+            // Preserve the fractional grab point while returning to desktop scale.
+            let size = PetPlacement.companionSize
+            let origin = CGPoint(x: pressedPointer.x - (pressedPointer.x - pressedFrame.minX) * size.width / max(1, pressedFrame.width),
+                                 y: pressedPointer.y - (pressedPointer.y - pressedFrame.minY) * size.height / max(1, pressedFrame.height))
+            pointerDrag = PetPointerDrag(pointer: pressedPointer, origin: origin)
+            setFlightFrame(CGRect(origin: origin, size: size))
+        } else {
+            setFlightFrame(home)
+            catView.face(behavior.mirrored, animated: false)
+        }
+        onHUDInterrupted()
+        setHUDBubbleSuppressed(false)
+    }
+
     private func move(_ point: NSPoint,finished: Bool) {
         guard !suppressed || fullScreenPinned || hoverPeeking || peekReturning else { return }
         if !dragging {
             guard !finished else { return }
+            dragging = true
+            interruptHUD(dragged: true)
             if hoverPeeking || peekReturning { pinHoverPeek() }
             else if behavior.edge != nil {
                 // Expand under the original grab point, not at a new unrelated window origin.
@@ -451,7 +600,7 @@ struct PetMenuPresentation: Equatable {
                 catView.setExpanded(from:nil,animated:false)
                 pointerDrag = PetPointerDrag(pointer:pressedPointer,origin:origin)
             }
-            dragging = true; clearBubbleWindows(); updateRotation()
+            clearBubbleWindows(); updateRotation()
         }
         guard let anchor = pointerDrag else { return }
         cat.setFrameOrigin(anchor.origin(at:point))
@@ -549,7 +698,16 @@ struct PetMenuPresentation: Equatable {
     private func layout() {
         guard behavior.edge == nil, let screen = screenForCat() else { return }
         let area = screen.visibleFrame.insetBy(dx:6,dy:6)
-        if lastCatFrame != cat.frame || lastArea != area { stableFrames = [:] }
+        if lastArea != area { stableFrames = [:] }
+        else if lastCatFrame != cat.frame {
+            // Carry speech along with its speaker instead of rerolling a layout at 60 Hz.
+            let dx = cat.frame.midX - lastCatFrame.midX, dy = cat.frame.midY - lastCatFrame.midY
+            let reserved = cat.frame.insetBy(dx: -4, dy: -4)
+            stableFrames = stableFrames.compactMapValues { old in
+                let moved = old.offsetBy(dx: dx, dy: dy)
+                return area.contains(moved) && !reserved.intersects(moved) ? moved : nil
+            }
+        }
         lastCatFrame = cat.frame; lastArea = area
         stableFrames = stableFrames.filter { order.contains($0.key) }
         let frames = PetPlacement.bubbles(around:cat.frame,sizes:order.compactMap { bubbles[$0]?.0.frame.size },in:area,seed:layoutSeed,preferred:order.map { stableFrames[$0] })
@@ -567,6 +725,7 @@ final class CatCompanionView: NSView {
     var onClick: () -> Void = {}, onDoubleClick: () -> Void = {}
     var artwork: CompanionArtwork = .cat { didSet { needsDisplay = true } }
     var breathes = true
+    var inFlight = false
     var fullScreenCompact = false { didSet { updateHelp(); window?.invalidateCursorRects(for:self) } }
     var onMove: (NSPoint,Bool) -> Void = { _,_ in }
     var onPress: (NSPoint) -> Void = { _ in }
@@ -616,6 +775,10 @@ final class CatCompanionView: NSView {
         return BreathStrip(image: strip, y: CGFloat(y), curve: pow(sin(.pi * (Double(y - 570) / 182)), 2))
     }
     private static let artworkScale = (PetPlacement.companionSize.height-2*8*0.6)/910
+    private var expandedScale: CGFloat {
+        folded == nil ? Self.artworkScale * min(bounds.width / PetPlacement.companionSize.width,
+                                               bounds.height / PetPlacement.companionSize.height) : Self.artworkScale
+    }
     private static let edgeDetailMagnification: CGFloat = 1.44
     private static let breathFrameSteps = 24
     private static var cachedBackingScale: CGFloat = 0
@@ -639,7 +802,7 @@ final class CatCompanionView: NSView {
     }
 
     private func drawCachedBreath(_ breath: Double, in context: CGContext) -> Bool {
-        guard !isAnimating, bounds.origin == .zero,
+        guard !isAnimating, !inFlight, bounds.origin == .zero,
               let backingScale = window?.backingScaleFactor else { return false }
         // Keep a single bounded cache at the current display's backing scale.
         if Self.cachedBackingScale != backingScale || Self.cachedBreathBounds != bounds.size {
@@ -670,7 +833,7 @@ final class CatCompanionView: NSView {
     }
 
     private func drawBreathStrips(_ breath: Double, over artwork: CGImage, centeredAt center: CGPoint, in context: CGContext) {
-        let scale = Self.artworkScale
+        let scale = expandedScale
         let origin = CGPoint(x: center.x - CGFloat(artwork.width) * scale / 2,
                              y: center.y + CGFloat(artwork.height) * scale / 2)
         for strip in Self.breathStrips {
@@ -680,7 +843,7 @@ final class CatCompanionView: NSView {
         }
     }
     private func drawArtwork(_ art: CGImage, centeredAt center: CGPoint, in context: CGContext, magnification: CGFloat = 1) {
-        let scale = Self.artworkScale*magnification
+        let scale = expandedScale*magnification
         let size = CGSize(width:CGFloat(art.width)*scale,height:CGFloat(art.height)*scale)
         context.draw(art,in:CGRect(x:center.x-size.width/2,y:center.y-size.height/2,width:size.width,height:size.height))
     }
@@ -933,7 +1096,9 @@ final class CatCompanionView: NSView {
         if let draw = artwork.draw { draw(bounds.insetBy(dx: 2, dy: bounds.height * 0.22)); return }
         guard let artwork = Self.catArtwork else { return }
         let center = CGPoint(x:bounds.midX,y:bounds.midY)
-        guard breathes && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+        // The outline is already moving. Avoid generating strip composites for
+        // each intermediate scale and resume breathing at the destination.
+        guard !inFlight && breathes && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
             drawArtwork(artwork, centeredAt: center, in: c)
             return
         }
@@ -1154,11 +1319,35 @@ extension DesktopPetController {
         controller.expandedFrame = controller.cat.frame
         var muted = 0, opened = 0
         controller.onDismiss = { muted += 1 }; controller.onOpenMonitor = { opened += 1 }
+        var reminderChanges = [[String]](), interruptions = 0
+        controller.onReminderChanged = { reminderChanges.append($0) }
+        controller.onHUDInterrupted = { interruptions += 1 }
         let alert = BubbleMessage(id:"fixture",title:"",message:"双肩放平",seconds:8,recovering:false)
         controller.present([alert],text:"")
         precondition(controller.bubbles.count == 1)
+        let home = controller.cat.frame
+        let perch = CGPoint(x: screen.visibleFrame.midX + 85, y: screen.visibleFrame.midY)
+        precondition(controller.followHUD(center: perch, left: false, emphasis: true, scale: 1.6))
+        controller.setHUDBubbleSuppressed(true)
+        controller.present([alert],text:"")
+        controller.advanceFlight(at: .infinity)
+        precondition(reminderChanges == [["双肩放平"]] && controller.bubbles.count == 1)
+        precondition(abs(controller.cat.frame.midX - perch.x) < 1 && controller.cat.frame.height > home.height)
+        controller.setHUDBubbleSuppressed(false)
+        controller.followHUD(center: nil, left: false, emphasis: false)
+        controller.advanceFlight(at: .infinity)
+        precondition(controller.cat.frame == home && controller.hudHome == nil && interruptions == 0)
+        precondition(prefs.object(forKey: "desktopPet.x") == nil)
+        precondition(controller.followHUD(center: perch, left: false, emphasis: false))
+        controller.advanceFlight(at: .infinity)
+        controller.applySuppression(true)
+        precondition(controller.hudHome == nil && controller.fullScreenReturn?.frame == home && interruptions == 1)
+        controller.applySuppression(false)
+        controller.catView.finishAnimations()
+        controller.present([alert],text:"")
         controller.fold(.right,screen:screen); controller.catView.finishAnimations()
         precondition(controller.behavior.edge == .right && controller.bubbles.isEmpty)
+        precondition(!controller.followHUD(center: perch, left: false, emphasis: false))
         precondition(controller.cat.frame.size == PetEdgeBehavior.foldedSize)
         let anchor = controller.cat.frame
         controller.catView.onDoubleClick(); precondition(opened == 1 && muted == 0 && controller.behavior.edge == .right)
@@ -1176,7 +1365,7 @@ extension DesktopPetController {
         controller.catView.onClick(); precondition(muted == 1)
         controller.catView.onDoubleClick(); precondition(opened == 2 && muted == 1)
         precondition(prefs.string(forKey:"desktopPet.edge") == nil)
-        return ["folded hit region matches the fixed edge entry", "folding hides bubbles without muting", "folded double click opens without expanding or muting", "full-screen suppression preserves folded intent and anchor", "full-screen exit does not replay bubbles", "interrupted press is cancelled without a stuck rotation pause", "folded single click unfolds and restores fresh alerts without muting", "expanded click gestures are preserved", "edge preference clears when unfolded (isolated preferences)"]
+        return ["HUD reuses the desktop panel and restores placement", "HUD interruption retains speech without re-triggering it", "HUD respects fullscreen and manual folds", "folded hit region matches the fixed edge entry", "folding hides bubbles without muting", "folded double click opens without expanding or muting", "full-screen suppression preserves folded intent and anchor", "full-screen exit does not replay bubbles", "interrupted press is cancelled without a stuck rotation pause", "folded single click unfolds and restores fresh alerts without muting", "expanded click gestures are preserved", "edge preference clears when unfolded (isolated preferences)"]
     }
 }
 
@@ -1243,6 +1432,17 @@ extension DesktopPetController {
         c.move(last,finished:true)
         precondition(c.pointerDrag == nil && !c.dragging)
         precondition(abs(c.cat.frame.minX-(last.x-offset.x))<1 && abs(c.cat.frame.minY-(last.y-offset.y))<1)
+        let perch = CGPoint(x: screen.visibleFrame.midX, y: screen.visibleFrame.midY)
+        precondition(c.followHUD(center: perch, left: true, emphasis: true, scale: 1.8))
+        c.advanceFlight(at: .infinity)
+        c.capturePress(at: CGPoint(x: c.cat.frame.midX, y: c.cat.frame.midY))
+        let drop = CGPoint(x: perch.x + 67, y: perch.y - 23)
+        c.move(drop, finished: false)
+        precondition(c.hudHome == nil && c.hudFlight == nil && c.dragging)
+        precondition(abs(c.cat.frame.midX - drop.x) < 1 && abs(c.cat.frame.midY - drop.y) < 1)
+        c.move(drop, finished: true)
+        c.followHUD(center: nil, left: true, emphasis: false)
+        precondition(c.hudFlight == nil && c.expandedFrame == c.cat.frame)
         var muted = 0
         c.onDismiss = { muted += 1 }
         c.fold(.left,screen:screen); c.catView.finishAnimations()

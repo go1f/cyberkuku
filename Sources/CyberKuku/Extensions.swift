@@ -9,7 +9,21 @@ struct CompanionArtwork: Identifiable {
     static let cat = CompanionArtwork(id: "cat", title: "小灰猫")
 }
 
+/// A presentation borrows the existing companion; appearance and interaction stay in the host.
+@MainActor
+protocol CompanionStage: AnyObject {
+    var onReminderChanged: ([String]) -> Void { get set }
+    var onHUDInterrupted: () -> Void { get set }
+    var visibleReminderMessages: [String] { get }
+    func setHUDBubbleSuppressed(_ value: Bool)
+    @discardableResult
+    func followHUD(center: CGPoint?, left: Bool, emphasis: Bool, scale: CGFloat) -> Bool
+}
+
+extension DesktopPetController: CompanionStage {}
+
 struct ExtensionContext {
+    let companion: CompanionStage?
     let bubbles: BubbleOutput
     let openSettings: () -> Void
     let restoringAtLaunch: Bool
@@ -73,6 +87,7 @@ final class ExtensionManager: ObservableObject {
     private let bubbles: BubbleHub
     private var catalogTask: Task<Void, Never>?
     private let fetchCatalog: @Sendable () async throws -> ExtensionCatalog
+    weak var companion: CompanionStage?
     var onChange: (String?, Bool) -> Void = { _, _ in }
     var openSettings: (String) -> Void = { _ in }
     @Published private(set) var installed: [String: Bool]
@@ -143,7 +158,7 @@ final class ExtensionManager: ObservableObject {
     private func start(_ entry: ExtensionRegistration, restoringAtLaunch: Bool) {
         let output = bubbles.open(entry.id)
         var extensionInstance = entry.activate(ExtensionContext(
-            bubbles: output, openSettings: { [weak self] in self?.openSettings(entry.id) },
+            companion: companion, bubbles: output, openSettings: { [weak self] in self?.openSettings(entry.id) },
             restoringAtLaunch: restoringAtLaunch))
         let stop = extensionInstance.stop
         extensionInstance.stop = { output.close(); stop() }
