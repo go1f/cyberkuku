@@ -563,7 +563,7 @@ struct PetMenuPresentation: Equatable {
     var snapshot: [String:Any] { ["catVisible":cat.isVisible,"bubbleCount":bubbles.count,"catFrame":NSStringFromRect(cat.frame),"hidden":hidden,"manuallyShown":manuallyShown,"edge":behavior.edge?.rawValue ?? "expanded","pose":behavior.pose.rawValue,"suppressed":suppressed,"hoverPeeking":hoverPeeking,"dragging":dragging] }
 }
 
-private final class CatCompanionView: NSView {
+final class CatCompanionView: NSView {
     var onClick: () -> Void = {}, onDoubleClick: () -> Void = {}
     var artwork: CompanionArtwork = .cat { didSet { needsDisplay = true } }
     var breathes = true
@@ -597,7 +597,7 @@ private final class CatCompanionView: NSView {
         return image.cgImage(forProposedRect:nil,context:nil,hints:nil)
     }()
     private static func piece(_ rect: CGRect) -> CGImage? { original?.cropping(to:rect)?.copy(maskingColorComponents:[245,255,245,255,245,255]) }
-    private static let catArtwork: CGImage? = {
+    static let catArtwork: CGImage? = {
         guard let masked = piece(CGRect(x: 220, y: 40, width: 540, height: 910)) else { return nil }
         // Resolve the white background mask once before AppKit draws the cat and its breath strips.
         guard let context = CGContext(data: nil, width: masked.width, height: masked.height, bitsPerComponent: 8,

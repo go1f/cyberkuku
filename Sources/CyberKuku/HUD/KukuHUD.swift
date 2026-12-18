@@ -29,6 +29,8 @@ final class KukuHUD: ObservableObject {
             }
     }
 
+    private var pointerLoop: Task<Void, Never>?
+    private var faded = false
     private let reader = WindowReader()
     private var trace = FocusTrace()
     private var demoStart: Double?
@@ -62,6 +64,12 @@ final class KukuHUD: ObservableObject {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.sharingType = .none
         panel.contentView = view
+        pointerLoop = Task { [weak self] in
+            while !Task.isCancelled {
+                self?.avoidPointer()
+                try? await Task.sleep(for: .milliseconds(self?.panel.isVisible == true ? 100 : 500))
+            }
+        }
         loop = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.sample()
@@ -71,6 +79,8 @@ final class KukuHUD: ObservableObject {
     }
 
     func stop() {
+        pointerLoop?.cancel()
+        pointerLoop = nil
         loop?.cancel()
         loop = nil
         clear()
@@ -85,22 +95,28 @@ final class KukuHUD: ObservableObject {
 
     private func place() {
         guard let area = NSScreen.screens.first?.visibleFrame else { return }
-        let origin = HUDLayout.origin(in: area, left: left)
-        if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
+        let frame = HUDLayout.frame(in: area, left: left)
+        if view.rootView.canvas != frame.size { view.rootView.canvas = frame.size }
+        if panel.frame != frame { panel.setFrame(frame, display: true) }
     }
 
     func toggleDemo() {
         demo.toggle()
         demoStart = demo ? ProcessInfo.processInfo.systemUptime : nil
-        if demo { display(HUDRehearsal.frame(0), opacity: 1) }
-        else { display(trace.items, opacity: 1) }
+        if demo { display(HUDRehearsal.frame(0), phase: .open) }
+        else { display(trace.items, phase: .quiet) }
     }
 
     private func sample() async {
         let now = ProcessInfo.processInfo.systemUptime
         if let demoStart {
             let frame = HUDRehearsal.frame(now - demoStart)
-            if !frame.isEmpty { display(frame, opacity: 1); return }
+            if !frame.isEmpty {
+                let t = now - demoStart
+                let age = t < 6 ? t : t < 9 ? 0 : t < 18 ? t - 9 : t - 18
+                display(frame, phase: age < 3 ? .open : age < 6 ? .edge : .quiet)
+                return
+            }
             toggleDemo()
         }
         let idle = [CGEventType.mouseMoved, .keyDown, .scrollWheel, .leftMouseDown, .leftMouseDragged, .rightMouseDown]
@@ -123,26 +139,49 @@ final class KukuHUD: ObservableObject {
             let title = permission ? await reader.title(of: pid) : ""
             guard !Task.isCancelled, !demo, permission == trusted, (!permission || titles),
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
-            trace.observe(FocusItem(name, title), at: now)
+            let item = FocusItem(name, title)
+            if titles && (!permission || item.subject.isEmpty) {
+                trace.observe(nil, at: now)
+            } else {
+                trace.observe(item, at: now)
+            }
         } else {
             trace.observe(nil, at: now)
         }
-        display(trace.items, opacity: idle > 50 || now - trace.started > 90 ? 0.52 : 1)
+        let age = now - trace.started
+        display(trace.items, phase: trace.candidate != nil ? .open : age < 5 ? .open : age < 8 ? .edge : .quiet)
     }
 
-    private func display(_ items: [FocusItem], opacity: CGFloat) {
+    private func avoidPointer() {
+        guard panel.isVisible else { return }
+        let width: CGFloat
+        switch view.rootView.phase {
+        case .open: width = HUDLayout.size.width
+        case .edge: width = 275
+        case .quiet: width = 40
+        }
+        var zone = panel.frame
+        let scaledWidth = width * zone.width / HUDLayout.size.width
+        if !left { zone.origin.x = zone.maxX - scaledWidth }
+        zone.size.width = scaledWidth
+        let pad: CGFloat = faded ? -14 : 0
+        let inside = zone.insetBy(dx: pad, dy: pad).contains(NSEvent.mouseLocation)
+        guard inside != faded else { return }
+        faded = inside
+        NSAnimationContext.runAnimationGroup {
+            $0.duration = inside ? 0.08 : 0.32
+            panel.animator().alphaValue = inside ? 0.025 : 1
+        }
+    }
+
+    private func display(_ items: [OrbitTask], phase: OrbitPhase) {
         guard !items.isEmpty else { panel.orderOut(nil); return }
-        if view.rootView.items != items || view.rootView.demo != demo {
-            view.rootView = HUDView(items: items, demo: demo, left: left)
+        if view.rootView.items != items || view.rootView.demo != demo || view.rootView.phase != phase {
+            view.rootView = HUDView(items: items, demo: demo, left: left, phase: phase, canvas: view.rootView.canvas)
         }
         place()
-        if panel.alphaValue != opacity {
-            NSAnimationContext.runAnimationGroup {
-                $0.duration = 0.45
-                panel.animator().alphaValue = opacity
-            }
-        }
         if !panel.isVisible { panel.orderFrontRegardless() }
+        avoidPointer()
     }
 }
 
@@ -155,18 +194,18 @@ private struct HUDSettings: View {
                     Text("左侧中部").tag(true)
                     Text("右侧中部").tag(false)
                 }
-                Toggle("显示窗口标题", isOn: $hud.titles)
+                Toggle("按窗口标题识别跨应用任务", isOn: $hud.titles)
                 if hud.titles && !hud.trusted {
                     Button("打开辅助功能设置…") {
                         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
                     }
                 }
-                Text("默认只显示应用名。窗口标题需辅助功能授权，可能包含私人信息。切换记录仅留在内存中，停用插件即清空。")
+                Text("关闭时仅区分应用。开启后按相似标题、相同文档或工单号归并。窗口标题需辅助功能授权，可能包含私人信息。切换记录仅留在内存中，停用插件即清空。")
                     .font(.callout).foregroundStyle(.secondary)
             }
             Section("场景演示") {
                 Button(hud.demo ? "结束演示" : "播放 24 秒演示") { hud.toggleDemo() }
-                Text("从 DSH 评审切到飞书会议，再回到 Agent 的比对结果。使用模拟数据，结束后自动恢复实时显示。")
+                Text("从确认付款期限切到准备演示，再回来回复采购。使用模拟数据，结束后自动恢复实时显示。")
                     .font(.callout).foregroundStyle(.secondary)
             }
         }

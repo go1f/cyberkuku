@@ -1,60 +1,143 @@
 import Foundation
 
-struct FocusItem: Identifiable, Equatable {
+/// The window is evidence, never the task identifier.
+struct FocusItem: Equatable {
     let source: String
     let subject: String
-    var id: String { source + "\n" + subject }
 
     init(_ app: String, _ title: String = "") {
         source = app
-        let clean = title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        subject = clean == app ? "" : String(clean.prefix(96))
+        let clean = String(title.unicodeScalars.filter { $0.properties.generalCategory != .format })
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let noise = [app, "Google Chrome", "Microsoft Edge", "Safari", "飞书云文档", "飞书", "Lark",
+                     "ChatGPT", "Codex", "Visual Studio Code", "Sublime Text", "预览", "新建标签页", "Untitled"]
+        var parts = clean.replacingOccurrences(of: " – ", with: " - ").replacingOccurrences(of: " — ", with: " - ").components(separatedBy: " - ")
+        while let last = parts.last, noise.contains(last) || last.hasPrefix("Sublime Text (") {
+            parts.removeLast()
+        }
+        var text = parts.joined(separator: " - ")
+        if text.hasPrefix("/") || text.hasPrefix("~/") {
+            text = (text as NSString).lastPathComponent
+        }
+        if text.hasSuffix(" · GitHub") {
+            text.removeLast(" · GitHub".count)
+            if text.hasPrefix("GitHub - ") { text.removeFirst("GitHub - ".count) }
+        }
+        subject = String(text.prefix(120))
+    }
+
+    var key: String {
+        var s = subject.lowercased()
+        for ext in [".pdf", ".docx", ".key", ".pptx", ".xlsx", ".md", ".txt", ".html", ".rtf"] where s.hasSuffix(ext) {
+            s.removeLast(ext.count)
+        }
+        return String(s.filter { $0.isLetter || $0.isNumber })
+    }
+
+    func matches(_ other: FocusItem) -> Bool {
+        let a = key, b = other.key
+        if a.isEmpty || b.isEmpty { return self == other }
+        if a == b { return a.count >= 3 || source == other.source }
+        let (short, long) = a.count < b.count ? (a,b) : (b,a)
+        // Shared issue identifiers are stronger evidence than a shared project name.
+        let pattern = #"(?i)\b[a-z]{2,12}-[0-9]{2,}\b"#
+        func ticket(_ s: String) -> String? {
+            s.range(of: pattern, options: .regularExpression).map { String(s[$0]).lowercased() }
+        }
+        if let x = ticket(subject), let y = ticket(other.subject) { return x == y }
+        let digits: (String) -> String = { String($0.filter(\.isNumber)) }
+        guard digits(a) == digits(b), short.count >= 4 else { return false }
+        if long.contains(short), short.count * 2 >= long.count,
+           short.contains(where: { !$0.isASCII }) || short.count >= 12 { return true }
+        func pairs(_ s: String) -> Set<String> {
+            Set(zip(s, s.dropFirst()).map { String([$0,$1]) })
+        }
+        let x = pairs(a), y = pairs(b)
+        let overlap = x.intersection(y).count
+        return overlap >= 5 && 2 * overlap >= x.count + y.count - (x.count + y.count) / 3
     }
 }
 
-/// Monotonic times. Ignore quick pass-throughs, keep a sustained task through interruptions.
+struct OrbitTask: Identifiable, Equatable {
+    let id: Int
+    let name: String
+    var note: String
+    var candidate = false
+    var resumed = false
+}
+
 struct FocusTrace {
+    private struct Entry {
+        var task: OrbitTask
+        let anchor: FocusItem
+        var last: FocusItem
+    }
+    private var history = [Entry]()
+    private var next = 0
     private var pending: FocusItem?
     private var since = 0.0
-    private var anchor: FocusItem?
-    private var previous: FocusItem?
-    private(set) var current: FocusItem?
     private(set) var started = 0.0
-
-    var items: [FocusItem] {
-        var seen = Set<String>()
-        return [current, anchor, previous].compactMap { $0 }.filter { seen.insert($0.id).inserted }
+    private(set) var candidate: OrbitTask?
+    var current: FocusItem? { history.first?.last }
+    var items: [OrbitTask] {
+        var list = history.filter { $0.task.id != candidate?.id }.prefix(candidate == nil ? 4 : 3).map(\.task)
+        if let candidate { list.append(candidate) }
+        return list
     }
 
     mutating func observe(_ item: FocusItem?, at time: Double) {
-        if pending != item {
-            pending = item
-            since = time
+        if pending != item { pending = item; since = time; candidate = nil }
+        guard let item, item != current else { return }
+        // Never chain fuzzy matches through a succession of mildly similar titles.
+        let index = history.firstIndex { $0.last == item || $0.anchor == item }
+            ?? history.firstIndex { $0.anchor.matches(item) }
+        if index == 0 {
+            guard time - since >= 0.5 else { return }
+            history[0].last = item
+            return
         }
-        guard let item, item != current, current == nil || time - since >= 2 else { return }
-        if let current {
-            // A long call should not evict the task that led into it.
-            let collaboration = ["飞书", "Lark", "Feishu"].contains(current.source)
-            if since - started >= 15 && (!collaboration || anchor == nil) { anchor = current }
-            previous = current
+        let title = item.subject.isEmpty ? item.source : item.subject
+        var task = index.map { history[$0].task } ?? OrbitTask(id: next, name: title, note: "")
+        if !history.isEmpty && time - since < 2 {
+            if time - since >= 0.5 {
+                task.candidate = true
+                candidate = task
+            }
+            return
         }
-        current = item
-        started = since
+        candidate = nil
+        if !history.isEmpty {
+            history[0].task.resumed = false
+            history[0].task.note = history[0].last.subject == history[0].task.name ? "" : history[0].last.subject
+        }
+        if let index {
+            var entry = history.remove(at: index)
+            entry.task.resumed = true
+            entry.task.note = "上次停在 " + entry.last.source +
+                (entry.last.subject == entry.task.name || entry.last.subject.isEmpty ? "" : " · " + entry.last.subject)
+            entry.last = item
+            history.insert(entry, at: 0)
+        } else {
+            history.insert(Entry(task: task, anchor: item, last: item), at: 0)
+            next += 1
+            if history.count > 12 { history.removeLast() }
+        }
+        started = time
     }
 }
 
 enum HUDRehearsal {
-    static let task = FocusItem("DSH", "供应商安全评审")
-    static let agent = FocusItem("Agent", "比对两版风险清单")
-    static let meeting = FocusItem("飞书", "供应商周会")
-    static let ready = FocusItem("Agent", "发现 3 处变化")
-    static func frame(_ elapsed: Double) -> [FocusItem] {
+    static func frame(_ elapsed: Double) -> [OrbitTask] {
+        let pay = OrbitTask(id: 0, name: "确认付款期限", note: "先问财务，能否改为 15 天")
+        let news = OrbitTask(id: 1, name: "校对上线公告", note: "补一张首页截图")
+        let test = OrbitTask(id: 2, name: "等压测结果", note: "第二轮测试中")
+        let deck = OrbitTask(id: 3, name: "准备周五演示", note: "新品提案 · 写开场")
         switch elapsed {
-        case ..<5: [task, agent]
-        case ..<12: [meeting, task, agent]
-        case ..<18: [ready, task, meeting]
-        case ..<24: [task, ready]
-        default: []
+        case ..<6: return [pay, news, test]
+        case ..<9: return [pay, news, test, OrbitTask(id: 3, name: "周五演示", note: "", candidate: true)]
+        case ..<18: return [deck, pay, news, test]
+        case ..<24: return [OrbitTask(id: 0, name: pay.name, note: "回复采购，确认 15 天账期", resumed: true), news, test, deck]
+        default: return []
         }
     }
 }
