@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Lit surfaces and both passes of the ring plane are baked by render_planets.cpp.
+/// Soft pigment washes, haze and the broken light thread are baked by render_planets.cpp.
 /// Keep the layout and orbit centre tied to the globe, independent of its rings.
 struct Planet: View {
     let id: Int

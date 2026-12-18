@@ -54,19 +54,22 @@ void dust(double x,double y,Pixel &p) {
     double t=s/116, r=d/57;
     double curl=clouds(t,r), warp=clouds(t+18,r*1.28+curl*2);
     double density=clouds(t*2+warp,r*2.6+curl*2.5);
-    double detail=clouds(t*3+curl*1.3,r*5+warp*3);
+    double detail=clouds(t*1.6+curl*.63,r*2.8+warp);
     double f=d+curl*99+warp*34+detail*10;
-    double depth=bell(f/38)*(.58+1.1*density)+.35*bell(d/68);
-    double filament=bell((f-12+detail*18)/7)+.48*bell((f+10)/2.5);
-    double illumination=smooth(.42+1.65*detail+1.9*density+.35*filament);
+    double depth=bell(f/56)*(.49+.8*density)+.36*bell(d/83);
+    double filament=bell((f-12+detail*18)/17);
+    double illumination=smooth(.48+.77*detail+.8*density+.1*filament);
     double mask=smooth(x/66)*smooth((590-x)/104)*smooth(y/39)*smooth((540-y)/39);
     double haze=mask*smooth((156-std::abs(d))/78)*clamp(depth,.0,1.);
-    RGB cold=blend({32,46,87},{27,97,107},smooth(.52+.65*sin(s*.017)+warp));
-    RGB gold=blend({215,129,123},{255,201,136},smooth(.34+.9*curl+.44*sin(s*.04)));
-    RGB warm=blend({102,174,183},gold,smooth(.65+.51*cos((s+59)*.013)+1.4*density));
+    RGB cold=blend({105,89,175},{64,157,180},smooth(.52+.65*sin(s*.017)+warp));
+    RGB gold=blend({231,145,211},{255,208,161},smooth(.34+.9*curl+.44*sin(s*.04)));
+    RGB warm=blend({121,209,220},gold,smooth(.65+.51*cos((s+59)*.013)+1.4*density));
     RGB illuminated=blend(warm,{255,244,213},smooth(illumination*1.18+filament*.35-.32));
     RGB base=blend(cold,illuminated,smooth(illumination+.16*filament-.13));
-    p.over(base,haze*clamp(.31+.24*depth+.1*filament,.0,.64));
+    // A slower, wider wash ties the drifting sparks to the opaline planets.
+    RGB veil=blend({182,150,241},{252,182,170},smooth(.7*cos(s*.019)+.52+warp));
+    p.over(veil,mask*.21*bell((d+10+curl*42)/68));
+    p.over(base,haze*clamp(.26+.12*depth+.04*filament,.0,.46));
     // Small high frequency star clusters, with a dust-free gap off the limb.
     double fleck=hash(int(x*scale),int(y*scale));
     if(fleck>.994) p.over({255,251,225},haze*(fleck-.994)*125);
@@ -101,6 +104,34 @@ void stars() {
 int main(){
     for(int y=0;y<H;++y) for(int x=0;x<W;++x)
         dust((x+.5)/scale,(y+.5)/scale,sky[y*W+x]);
+    // Soften just the premultiplied cloud field, before adding the pinpoints.
+    std::vector<Pixel> buffer(W*H);
+    for(int step : {1, W, 1, W, 1, W}) {
+        constexpr int radius = 4*scale;
+        constexpr double weight = 1.0/(2*radius+1);
+        const int count = step == 1 ? W : H;
+        const int lines = step == 1 ? H : W;
+        for(int j=0; j<lines; j++) {
+            int base = step == 1 ? j*W : j;
+            auto sample=[&](int i){ return sky[base + clamp(i,0,count-1)*step]; };
+            Pixel sum;
+            for(int i=-radius;i<radius;i++) {
+                auto p=sample(i);
+                sum.rgb=sum.rgb+p.rgb;
+                sum.alpha+=p.alpha;
+            }
+            for(int i=0;i<count;i++) {
+                Pixel a=sample(i+radius);
+                sum.rgb=sum.rgb+a.rgb;
+                sum.alpha+=a.alpha;
+                buffer[base+i*step]={sum.rgb*weight,sum.alpha*weight};
+                Pixel b=sample(i-radius);
+                sum.rgb=sum.rgb+b.rgb*(-1);
+                sum.alpha-=b.alpha;
+            }
+        }
+        buffer.swap(sky);
+    }
     stars();
     std::vector<uint8_t> bytes; bytes.reserve(W*H*4);
     for(auto p:sky){

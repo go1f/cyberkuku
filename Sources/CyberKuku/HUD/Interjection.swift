@@ -5,6 +5,7 @@ struct Interjection: View {
     let message: String
     let context: String
     let left: Bool
+    let scale: CGFloat
     private let pen = Color(red: 0.15, green: 0.12, blue: 0.14)
     private let coral = Color(red: 1, green: 0.47, blue: 0.35)
     private let cream = Color(red: 1, green: 0.99, blue: 0.95)
@@ -40,7 +41,7 @@ struct Interjection: View {
 
     private var panel: some View {
         Canvas { c, _ in
-            c.scaleBy(x: 0.75, y: 0.75)
+            c.scaleBy(x: 0.75*scale, y: 0.75*scale)
             c.translateBy(x: -450, y: -30)
             var dots = Path()
             for j in -17...17 {
@@ -83,16 +84,15 @@ struct Interjection: View {
         ZStack {
             EllipticalGradient(colors: [cream, coral.opacity(0.29), coral.opacity(0)], endRadiusFraction: 0.5)
             panel
-            VStack(spacing: 3) {
+            VStack(spacing: 3*scale) {
                 ForEach(lines.indices, id: \.self) { index in
                     let main = index == 0
-                    let size: CGFloat = main ? 91 : 72
+                    let size: CGFloat = (main ? 91 : 72) * scale
                     Text(verbatim: lines[index] + (index == lines.count-1 && !lines[index].hasSuffix("！") ? "！" : ""))
                         .font(CompanionLettering.comicFontRegistered ?
                               .custom("ZCOOLKuaiLe-Regular", size: size) : .system(size: size, weight: .heavy))
                         .foregroundStyle(main ? pen : Color(red: 0.82, green: 0.22, blue: 0.11))
                         .lineLimit(1).minimumScaleFactor(0.25)
-                        .shadow(color: main ? pen : .clear, radius: 0, x: 1.3, y: 0)
                         .background(alignment: .bottom) {
                             if !main {
                                 GeometryReader { box in
@@ -103,25 +103,25 @@ struct Interjection: View {
                                         p.addLine(to: .init(x: w*0.94,y: 18))
                                         p.addLine(to: .init(x: w,y: 26))
                                         p.addLine(to: .init(x: 0,y: 28))
-                                    }.fill(gold)
-                                }.frame(height: 28).padding(.horizontal,-7)
+                                    }.fill(gold).scaleEffect(x: 1, y: scale, anchor: .bottom)
+                                }.frame(height: 28).padding(.horizontal,-7*scale)
                             }
                         }
-                        .offset(x: main ? -16 : 21)
+                        .offset(x: (main ? -16 : 21)*scale)
                 }
             }
-            .frame(width: 300)
+            .frame(width: 300*scale)
             .rotationEffect(.degrees(left ? 5 : -5))
-            .position(x: left ? 284 : 306, y: 233)
+            .position(x: (left ? 284 : 306)*scale, y: 233*scale)
             if !context.isEmpty {
-                Text(verbatim: context).font(.system(size:16,weight:.semibold)).lineLimit(1)
+                Text(verbatim: context).font(.system(size:16*scale,weight:.semibold)).lineLimit(1)
                     .truncationMode(.middle).foregroundStyle(cream)
-                    .padding(.horizontal,14).padding(.vertical,7).background(pen)
-                    .frame(maxWidth:224)
+                    .padding(.horizontal,14*scale).padding(.vertical,7*scale).background(pen)
+                    .frame(maxWidth:224*scale)
                     .rotationEffect(.degrees(left ? -4 : 4))
-                    .position(x:left ? 345 : 245,y:401)
+                    .position(x:(left ? 345 : 245)*scale,y:401*scale)
             }
         }
-        .frame(width: 590,height: 540)
+        .frame(width: 590*scale,height: 540*scale)
     }
 }

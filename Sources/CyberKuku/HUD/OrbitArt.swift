@@ -26,7 +26,7 @@ struct OrbitArt: View {
     private static let nebula = Bundle.main.url(forResource: "Nebula", withExtension: "png", subdirectory: "Planets")
         .flatMap { NSImage(contentsOf: $0) }?.cgImage(forProposedRect: nil, context: nil, hints: nil)
     private let pearl = Color(red: 1, green: 0.95, blue: 0.79)
-    private let sea = Color(red: 0.13, green: 0.32, blue: 0.38)
+    private let sea = Color(red: 0.38, green: 0.31, blue: 0.56)
     private var day: Bool { scheme == .light }
 
     var body: some View {
@@ -42,7 +42,7 @@ struct OrbitArt: View {
                     startPoint: CGPoint(x: 0, y: 23), endPoint: CGPoint(x: 0, y: 512))
                 // A fine illuminated spine, two broken, tilted arcs and a falloff around the sunward side.
                 let spine = OrbitPath.stroke(from: -1.92, to: 1.92)
-                ctx.stroke(spine, with: .color(sea.opacity(0.25)), lineWidth: 1.9)
+                ctx.stroke(spine, with: .color(sea.opacity(0.14)), lineWidth: 1.9)
                 ctx.stroke(spine, with: sheen, lineWidth: 1.05)
                 for (a, b, spread) in [(-1.78, 0.44, 15.0), (-0.8, 1.92, -11.0), (0.3, 1.31, 28.0)] {
                     let thread = OrbitPath.stroke(from: a, to: b, spread: spread)
@@ -52,7 +52,7 @@ struct OrbitArt: View {
                 }
                 let flare = OrbitPath.point(-0.115)
                 ctx.fill(Path(ellipseIn: CGRect(x: flare.x-70, y: flare.y-70, width: 140, height: 140)),
-                         with: .radialGradient(Gradient(colors: [active.opacity(0.67), active.opacity(0)]),
+                         with: .radialGradient(Gradient(colors: [active.opacity(0.31), active.opacity(0)]),
                                                center: flare, startRadius: 15, endRadius: 70))
             }
             if moving && !reduced {
@@ -72,7 +72,7 @@ struct OrbitArt: View {
         let light = Color(red: 1, green: 0.97, blue: 0.85)
         // Trails follow orbital phase, so each head and its taper move together.
         for i in 0..<3 {
-            let cycle = [12.0, 20.0, 15.0][i]
+            let cycle = [15.0, 24.0, 20.0][i]
             let angle = (time/cycle + Double(i)*0.37).truncatingRemainder(dividingBy: 1) * 4.4 - 2.1
             let spread = [0.0, 15, -11][i]
             let head = OrbitPath.point(angle, spread: spread)

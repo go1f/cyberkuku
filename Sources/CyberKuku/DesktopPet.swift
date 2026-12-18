@@ -1,3 +1,4 @@
+import Accelerate
 import AppKit
 import PostureCore
 
@@ -506,7 +507,9 @@ struct PetMenuPresentation: Equatable {
         let size = PetPlacement.companionSize
         let frame = CGRect(x: center.x - size.width * factor / 2, y: center.y - size.height * factor / 2,
                            width: size.width * factor, height: size.height * factor)
-        let target = PetPlacement.clamp(frame, to: screen.visibleFrame)
+        // The window and the destination bitmap use the same physical pixel grid.
+        let aligned = screen.backingAlignedRect(frame, options: .alignAllEdgesNearest)
+        let target = PetPlacement.clamp(aligned, to: screen.visibleFrame)
         guard target != hudTarget else { return true }
         guard !flightBlocked(home: hudHome ?? cat.frame, destination: target) else { return false }
         if hudHome == nil { hudHome = cat.frame }
@@ -842,10 +845,45 @@ final class CatCompanionView: NSView {
                                                  width: (220 + shift) * scale, height: 2 * scale))
         }
     }
+    // One high-quality sample from the original, shared by all breath poses
+    // at the current size. Never cache a transient size during flight or a flip.
+    private var perchedArtwork: CGImage?
+    private func ink(_ art: CGImage, width: Int, height: Int) -> CGImage? {
+        if let cached = perchedArtwork, cached.width == width, cached.height == height { return cached }
+        guard width > 0, height > 0, let source = art.dataProvider?.data,
+              let bytes = CFDataGetBytePtr(source),
+              let target = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                     bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        var input = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: bytes),
+                                  height: UInt(art.height), width: UInt(art.width), rowBytes: art.bytesPerRow)
+        var output = vImage_Buffer(data: target.data, height: UInt(height), width: UInt(width), rowBytes: target.bytesPerRow)
+        let result = withExtendedLifetime(source) {
+            vImageScale_ARGB8888(&input, &output, nil, vImage_Flags(kvImageHighQualityResampling))
+        }
+        guard result == kvImageNoError else { return nil }
+        perchedArtwork = target.makeImage()
+        return perchedArtwork
+    }
+
     private func drawArtwork(_ art: CGImage, centeredAt center: CGPoint, in context: CGContext, magnification: CGFloat = 1) {
         let scale = expandedScale*magnification
         let size = CGSize(width:CGFloat(art.width)*scale,height:CGFloat(art.height)*scale)
-        context.draw(art,in:CGRect(x:center.x-size.width/2,y:center.y-size.height/2,width:size.width,height:size.height))
+        let rect = CGRect(x:center.x-size.width/2,y:center.y-size.height/2,width:size.width,height:size.height)
+        if scale > Self.artworkScale, folded == nil, !inFlight, !isAnimating, art === Self.catArtwork,
+           art.bitsPerPixel == 32 {
+            let pixels = context.convertToDeviceSpace(rect)
+            let aligned = CGRect(x: pixels.minX.rounded(), y: pixels.minY.rounded(),
+                                 width: pixels.width.rounded(), height: pixels.height.rounded())
+            if let frame = ink(art, width: Int(aligned.width), height: Int(aligned.height)) {
+                context.saveGState()
+                context.interpolationQuality = .none
+                context.draw(frame, in: context.convertToUserSpace(aligned))
+                context.restoreGState()
+                return
+            }
+        }
+        context.draw(art,in:rect)
     }
     /// Inset the outside of the ink and let the gray fill advance inside it.
     /// This compensates for the increase in stroke width at edgeDetailMagnification.

@@ -56,8 +56,8 @@ struct HUDView: View {
     @Environment(\.colorScheme) private var scheme
     private var paper: Color { scheme == .dark ? Color(red: 0.09, green: 0.16, blue: 0.15) : Color(red: 1, green: 0.98, blue: 0.91) }
     private var ink: Color { scheme == .dark ? Color(red: 1, green: 0.98, blue: 0.91) : Color(red: 0.07, green: 0.19, blue: 0.16) }
-    private let colors = [Color(red: 0.95, green: 0.39, blue: 0.2), Color(red: 0.15, green: 0.63, blue: 0.51),
-                          Color(red: 0.94, green: 0.67, blue: 0.18), Color(red: 0.91, green: 0.42, blue: 0.53)]
+    private let colors = [Color(red: 0.97, green: 0.54, blue: 0.5), Color(red: 0.3, green: 0.76, blue: 0.71),
+                          Color(red: 0.98, green: 0.7, blue: 0.38), Color(red: 0.72, green: 0.55, blue: 0.9)]
     private var open: Bool { phase == .open }
     private var quiet: Bool { phase == .quiet }
 
@@ -72,7 +72,8 @@ struct HUDView: View {
         return ZStack {
             Planet(id: task.id, diameter: diameter, active: active && open)
                 .opacity(task.candidate ? 0.54 : 1)
-                .shadow(color: .black.opacity(0.28), radius: open ? 4 : 1, y: open ? 3 : 1)
+                .shadow(color: tint.opacity(open ? 0.56 : 0.32), radius: open ? 9 : 2)
+                .shadow(color: .indigo.opacity(0.2), radius: open ? 4 : 1, y: open ? 3 : 1)
             VStack(alignment: left ? .trailing : .leading, spacing: active && open ? 14 : 7) {
                 Text(task.name + (task.candidate ? "？" : ""))
                     .font(.system(size: open ? (active ? 50 : 25) : (active ? 19 : 16), weight: active ? .heavy : .semibold))
@@ -130,21 +131,27 @@ struct HUDView: View {
     }
 
     var body: some View {
+        let scale = min(canvas.width / HUDLayout.size.width, canvas.height / HUDLayout.size.height)
         ZStack {
-            orbit
+            orbit.frame(width: HUDLayout.size.width, height: HUDLayout.size.height)
+                .scaleEffect(scale)
+            // Lay out lettering and ink directly at the final point size. Never
+            // upscale the comic as part of the defocused orbital canvas.
             if let interruption {
-                Interjection(message: interruption, context: items.first?.name ?? "", left: left)
+                Interjection(message: interruption, context: items.first?.name ?? "", left: left, scale: scale)
                     .transition(reduced ? .opacity : .scale(scale: 0.13, anchor: UnitPoint(x: left ? 0.22 : 0.78, y: 0.76)).combined(with: .opacity))
             }
-            if demo { Text("演示").font(.caption).foregroundStyle(ink).padding(5).background(paper, in: Capsule()).position(x: left ? 42 : 548, y: 511) }
+            if demo {
+                Text("演示").font(.system(size: 10*scale)).foregroundStyle(ink)
+                    .padding(5*scale).background(paper, in: Capsule())
+                    .position(x: (left ? 42 : 548)*scale, y: 511*scale)
+            }
         }
-        .frame(width: HUDLayout.size.width, height: HUDLayout.size.height)
+        .frame(width: canvas.width, height: canvas.height)
         .animation(reduced ? nil : .easeInOut(duration: 0.86), value: items)
         .animation(reduced ? nil : .easeInOut(duration: 0.655), value: phase)
         .animation(reduced ? nil : (interruption == nil ? .easeOut(duration: 0.24) :
                        .spring(response: 0.38, dampingFraction: 0.71).delay(0.13)), value: interruption)
-        .scaleEffect(min(canvas.width / HUDLayout.size.width, canvas.height / HUDLayout.size.height))
-        .frame(width: canvas.width, height: canvas.height)
         .allowsHitTesting(false)
     }
 }
