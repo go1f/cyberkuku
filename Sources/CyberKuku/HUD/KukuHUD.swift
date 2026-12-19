@@ -2,21 +2,6 @@ import AppKit
 import SwiftUI
 import ApplicationServices
 
-private actor WindowReader {
-    func title(of pid: pid_t) -> String {
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.2)
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &value) == .success,
-              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return "" }
-        let window = value as! AXUIElement
-        AXUIElementSetMessagingTimeout(window, 0.2)
-        var title: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &title) == .success else { return "" }
-        return title as? String ?? ""
-    }
-}
-
 @MainActor
 final class KukuHUD: ObservableObject {
     static var registration: ExtensionRegistration {
@@ -67,7 +52,39 @@ final class KukuHUD: ObservableObject {
         }
     }
 
+    private let hit = NSPanel(contentRect:.zero, styleMask:[.borderless,.nonactivatingPanel], backing:.buffered, defer:false)
+    private var restoring: Task<Void,Never>?
+    private var revision = 0
+
+    @objc private func resumePrevious() {
+        guard hit.isVisible, let target = pendingItems.last, target.canReturn, restoring == nil else { return }
+        if demo {
+            demoStart = ProcessInfo.processInfo.systemUptime - 17
+            display(HUDRehearsal.frame(17),phase:.open)
+            return
+        }
+        revision += 1
+        restoring = Task { [weak self, reader] in
+            let success = await reader.restore(id:target.id)
+            guard let self, !Task.isCancelled else { return }
+            self.restoring = nil
+            if success { self.trace.resume(target.id, at:ProcessInfo.processInfo.systemUptime) }
+            else { self.trace.discard(target.id) }
+            self.display(self.trace.items,phase:.open)
+        }
+    }
+
     func start() {
+        hit.backgroundColor = NSColor.black.withAlphaComponent(0.005)
+        hit.isOpaque = false
+        hit.hasShadow = false
+        hit.hidesOnDeactivate = false
+        hit.level = .floating
+        hit.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary,.ignoresCycle]
+        let button = NSButton(title:"",target:self,action:#selector(resumePrevious))
+        button.setAccessibilityLabel("切回上一项任务")
+        button.isBordered = false
+        hit.contentView = button
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = false
@@ -109,6 +126,10 @@ final class KukuHUD: ObservableObject {
     }
 
     private func clear() {
+        revision += 1
+        restoring?.cancel()
+        restoring = nil
+        Task { [reader] in await reader.reset() }
         trace = FocusTrace()
         hide()
     }
@@ -120,6 +141,7 @@ final class KukuHUD: ObservableObject {
         pendingItems = []
         companion?.setHUDBubbleSuppressed(false)
         companion?.followHUD(center: nil, left: left, emphasis: false, scale: 1)
+        hit.orderOut(nil)
         panel.orderOut(nil)
         faded = false
         panel.alphaValue = 1
@@ -136,6 +158,9 @@ final class KukuHUD: ObservableObject {
     }
 
     func toggleDemo() {
+        revision += 1
+        restoring?.cancel()
+        restoring = nil
         demo.toggle()
         demoBeat = false
         yielded = false
@@ -146,16 +171,19 @@ final class KukuHUD: ObservableObject {
 
     private func sample() async {
         let now = ProcessInfo.processInfo.systemUptime
+        guard restoring == nil else { return }
+        let generation = revision
         if let demoStart {
             let frame = HUDRehearsal.frame(now - demoStart)
             if !frame.isEmpty {
                 let t = now - demoStart
-                let age = t < 6 ? t : t < 9 ? 0 : t < 18 ? t - 9 : t - 18
-                demoBeat = (12..<15).contains(t)
-                display(frame, phase: age < 3 ? .open : age < 6 ? .edge : .quiet)
+
+                demoBeat = (20..<22).contains(t)
+                display(frame, phase: t < 23 ? .open : .quiet)
                 return
             }
             toggleDemo()
+            return
         }
         let idle = [CGEventType.mouseMoved, .keyDown, .scrollWheel, .leftMouseDown, .leftMouseDragged, .rightMouseDown]
             .map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }.min() ?? 0
@@ -175,19 +203,24 @@ final class KukuHUD: ObservableObject {
            let name = front.localizedName {
             let pid = front.processIdentifier
             let title = permission ? await reader.title(of: pid) : ""
-            guard !Task.isCancelled, !demo, permission == trusted, (!permission || titles),
+            guard generation == revision, !Task.isCancelled, !demo, permission == trusted, (!permission || titles),
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
             let item = FocusItem(name, title)
             if titles && (!permission || item.subject.isEmpty) {
                 trace.observe(nil, at: now)
             } else {
                 trace.observe(item, at: now)
+                if trace.current == item, let active = trace.items.first {
+                    await reader.remember(id:active.id,pid:pid,title:title)
+                    guard generation == revision, !Task.isCancelled else { return }
+                }
             }
         } else {
             trace.observe(nil, at: now)
         }
         let age = now - trace.started
-        display(trace.items, phase: trace.candidate != nil ? .open : age < 5 ? .open : age < 8 ? .edge : .quiet)
+        if trace.candidate == nil && age >= 8 && message == nil && !panel.isVisible { return }
+        display(trace.items, phase: trace.candidate != nil || age < 8 ? .open : .quiet)
     }
 
     private func avoidPointer() {
@@ -210,13 +243,14 @@ final class KukuHUD: ObservableObject {
             if hypot(start.x - pointer.x, start.y - pointer.y) < 3 { return }
             revealPointer = nil
         }
-        let inside = zone.insetBy(dx: pad, dy: pad).contains(pointer)
+        let onButton = hit.isVisible && hit.frame.insetBy(dx:-12,dy:-12).contains(pointer)
+        let inside = !onButton && zone.insetBy(dx: pad, dy: pad).contains(pointer)
         guard inside != faded else { return }
         faded = inside
         if message != nil { companion?.setHUDBubbleSuppressed(!inside) }
         NSAnimationContext.runAnimationGroup {
             $0.duration = inside ? 0.08 : 0.32
-            panel.animator().alphaValue = inside ? 0.025 : 1
+            panel.animator().alphaValue = inside ? (hit.isVisible ? 0.22 : 0.025) : 1
         }
     }
 
@@ -265,7 +299,7 @@ final class KukuHUD: ObservableObject {
     }
 
     private func render() {
-        guard !pendingItems.isEmpty || message != nil else { hide(); return }
+        guard (!pendingItems.isEmpty && pendingPhase != .quiet) || message != nil else { hide(); return }
         place()
         var line = message
         if demoBeat && companion?.visibleReminderMessages.isEmpty == true { line = "双肩放平" }
@@ -281,6 +315,15 @@ final class KukuHUD: ObservableObject {
         }
         companion?.setHUDBubbleSuppressed(message != nil && !faded)
         let current = view.rootView
+        if line == nil, current.interruption == nil, current.perched, perched,
+           current.demo == demo, let active = pendingItems.first, current.items.first?.id != active.id {
+            companion?.hopHUD(returning:active.resumed)
+        }
+        if line == nil && pendingItems.last?.canReturn == true {
+            let s = panel.frame.height/480
+            hit.setFrame(CGRect(x:panel.frame.minX+16*s,y:panel.frame.maxY-329*s,width:93*s,height:32*s),display:true)
+            if !hit.isVisible { hit.orderFrontRegardless() }
+        } else { hit.orderOut(nil) }
         if !faded && (phase == .open && current.phase != .open || line != nil && current.interruption == nil) {
             revealPointer = NSEvent.mouseLocation
         }

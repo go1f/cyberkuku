@@ -18,7 +18,7 @@ struct PetMenuPresentation: Equatable {
     var onHUDInterrupted: () -> Void = {}
     private(set) var visibleReminderMessages: [String] = []
     private var hudBubbleSuppressed = false
-    // The same panel flies to the orbit. Its temporary frame never becomes
+    // The same panel flies to the task. Its temporary frame never becomes
     // the saved desktop placement, even when the user changes Spaces mid-flight.
     private struct Flight {
         let from: CGRect
@@ -26,10 +26,12 @@ struct PetMenuPresentation: Equatable {
         let began: Double
         let duration: Double
         let emphasis: Bool
+        let arc: CGVector
     }
     private var hudHome: CGRect?
     private var hudTarget: CGRect?
     private var hudFlight: Flight?
+    private var hudOnLeft = false
     private let cat = PassivePanel(contentRect:NSRect(origin:.zero,size:PetPlacement.companionSize),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
     private var bubbles: [String:(PassivePanel,ComicBubbleView)] = [:]
     private var order: [String] = []
@@ -510,13 +512,32 @@ struct PetMenuPresentation: Equatable {
         // The window and the destination bitmap use the same physical pixel grid.
         let aligned = screen.backingAlignedRect(frame, options: .alignAllEdgesNearest)
         let target = PetPlacement.clamp(aligned, to: screen.visibleFrame)
-        guard target != hudTarget else { return true }
+        guard target != hudTarget || left != hudOnLeft else { return true }
         guard !flightBlocked(home: hudHome ?? cat.frame, destination: target) else { return false }
         if hudHome == nil { hudHome = cat.frame }
+        hudOnLeft = left
         hudTarget = target
         catView.face(!left, animated: !reduced)
         fly(to: target, emphasis: emphasis)
         return true
+    }
+
+    /// Bounce the original panel without resizing or re-rasterizing the seated cat.
+    /// The chair clears the title before moving inward, then lands on the same pixel.
+    func hopHUD(returning: Bool) {
+        guard enabled, allowsDisplay, !reduced, !suppressed, !hudBubbleSuppressed,
+              !dragging, !catView.isPressed, !catView.hasPendingClick,
+              let target = hudTarget, hudFlight == nil,
+              let screen = screenForCat() else { return }
+        let area = screen.visibleFrame
+        let room = hudOnLeft ? area.maxX - target.maxX : target.minX - area.minX
+        let reach = min(room, target.width * (returning ? 0.82 : 0.58))
+        let lift = min(area.maxY - target.maxY, target.height * (returning ? 0.59 : 0.46))
+        guard lift > 0, reach > 0 else { return }
+        let arc = CGVector(dx: hudOnLeft ? reach : -reach, dy: lift)
+        hudFlight = Flight(from: target, to: target, began: ProcessInfo.processInfo.systemUptime,
+                           duration: 0.7, emphasis: false, arc: arc)
+        ensureTimer()
     }
 
     // During a move between displays, evaluate the endpoints, not an intermediate screen.
@@ -529,7 +550,14 @@ struct PetMenuPresentation: Equatable {
 
     private func fly(to target: CGRect, emphasis: Bool) {
         let now = ProcessInfo.processInfo.systemUptime
-        hudFlight = Flight(from: cat.frame, to: target, began: now, duration: emphasis ? 0.36 : 0.54, emphasis: emphasis)
+        let start = cat.frame
+        let dx = abs(target.midX - start.midX), dy = abs(target.midY - start.midY)
+        // A nearly vertical transfer still needs a visible curve. Bend toward the
+        // interior on the way out and on the way home, even on a second display.
+        let bend = emphasis ? 0 : min(target.width, max(0, dy - dx) * 0.23)
+        let arc = CGVector(dx: hudOnLeft ? bend : -bend, dy: min(42, hypot(dx, dy) * 0.16))
+        hudFlight = Flight(from: start, to: target, began: now, duration: emphasis ? 0.36 : 0.65,
+                           emphasis: emphasis, arc: arc)
         if reduced || target == cat.frame { advanceFlight(at: .infinity) }
         ensureTimer()
     }
@@ -545,19 +573,26 @@ struct PetMenuPresentation: Equatable {
             return
         }
         let start = flight.from, end = flight.to
-        let distance = hypot(end.midX - start.midX, end.midY - start.midY)
-        let lift = sin(.pi * t) * min(42, distance * 0.16)
+        let rise = sin(.pi * t)
+        let offset = flight.arc.dx * rise * rise
+        let lift = flight.arc.dy * rise
         // A small overshoot makes the cat lean in as its line appears.
-        let pop = flight.emphasis ? 1 + 0.13 * sin(.pi * t) * t : 1
+        let pop = flight.emphasis ? 1 + 0.13 * rise * t : 1
         let w = (start.width + (end.width - start.width) * t) * pop
         let h = (start.height + (end.height - start.height) * t) * pop
-        setFlightFrame(CGRect(x: start.midX + (end.midX - start.midX) * t - w / 2,
+        setFlightFrame(CGRect(x: start.midX + (end.midX - start.midX) * t + offset - w / 2,
                               y: start.midY + (end.midY - start.midY) * t + lift - h / 2,
                               width: w, height: h))
     }
 
     private func setFlightFrame(_ frame: CGRect) {
-        catView.inFlight = hudFlight != nil
+        // A stationary-size hop is translated by the compositor. Keep the
+        // sharp backing image and the existing breath cache through the jump.
+        let resampling = hudFlight.map { $0.from.size != $0.to.size || $0.emphasis } ?? false
+        if catView.inFlight != resampling {
+            catView.inFlight = resampling
+            catView.needsDisplay = true
+        }
         if frame.size == cat.frame.size {
             cat.setFrameOrigin(frame.origin)
         } else {
@@ -1371,17 +1406,43 @@ extension DesktopPetController {
         controller.advanceFlight(at: .infinity)
         precondition(reminderChanges == [["双肩放平"]] && controller.bubbles.count == 1)
         precondition(abs(controller.cat.frame.midX - perch.x) < 1 && controller.cat.frame.height > home.height)
+        controller.hopHUD(returning: false)
+        precondition(controller.hudFlight == nil)
         controller.setHUDBubbleSuppressed(false)
+        let parked = controller.cat.frame
+        controller.hopHUD(returning: false)
+        if controller.reduced {
+            precondition(controller.hudFlight == nil)
+        } else {
+            guard let hop = controller.hudFlight else { preconditionFailure("Missing HUD hop") }
+            controller.advanceFlight(at: hop.began + hop.duration / 2)
+            let apex = controller.cat.frame
+            precondition(apex.midX < parked.midX && apex.midY > parked.midY)
+            precondition(apex.size == parked.size && !controller.catView.inFlight)
+            precondition(controller.followHUD(center: perch, left: false, emphasis: true, scale: 1.6))
+            controller.hopHUD(returning: true)
+            precondition(controller.hudFlight?.began == hop.began)
+            controller.advanceFlight(at: .infinity)
+            precondition(controller.cat.frame == parked && controller.hudHome == home)
+        }
         controller.followHUD(center: nil, left: false, emphasis: false)
         controller.advanceFlight(at: .infinity)
         precondition(controller.cat.frame == home && controller.hudHome == nil && interruptions == 0)
         precondition(prefs.object(forKey: "desktopPet.x") == nil)
         precondition(controller.followHUD(center: perch, left: false, emphasis: false))
         controller.advanceFlight(at: .infinity)
+        controller.hopHUD(returning: true)
         controller.applySuppression(true)
-        precondition(controller.hudHome == nil && controller.fullScreenReturn?.frame == home && interruptions == 1)
+        precondition(controller.hudFlight == nil && controller.hudHome == nil)
+        precondition(controller.fullScreenReturn?.frame == home && interruptions == 1)
         controller.applySuppression(false)
         controller.catView.finishAnimations()
+        precondition(controller.followHUD(center: perch, left: false, emphasis: false))
+        controller.advanceFlight(at: .infinity)
+        controller.hopHUD(returning: false)
+        controller.suspendAppearance(.screenLocked)
+        precondition(controller.hudFlight == nil && controller.hudHome == nil && controller.cat.frame == home)
+        controller.resumeAppearance(.screenLocked)
         controller.present([alert],text:"")
         controller.fold(.right,screen:screen); controller.catView.finishAnimations()
         precondition(controller.behavior.edge == .right && controller.bubbles.isEmpty)
@@ -1473,6 +1534,11 @@ extension DesktopPetController {
         let perch = CGPoint(x: screen.visibleFrame.midX, y: screen.visibleFrame.midY)
         precondition(c.followHUD(center: perch, left: true, emphasis: true, scale: 1.8))
         c.advanceFlight(at: .infinity)
+        c.hopHUD(returning: true)
+        if let hop = c.hudFlight {
+            c.advanceFlight(at: hop.began + hop.duration / 2)
+            precondition(c.cat.frame.midX > perch.x && c.cat.frame.midY > perch.y)
+        }
         c.capturePress(at: CGPoint(x: c.cat.frame.midX, y: c.cat.frame.midY))
         let drop = CGPoint(x: perch.x + 67, y: perch.y - 23)
         c.move(drop, finished: false)

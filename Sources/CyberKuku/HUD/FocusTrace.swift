@@ -64,6 +64,7 @@ struct OrbitTask: Identifiable, Equatable {
     var note: String
     var candidate = false
     var resumed = false
+    var canReturn = false
 }
 
 struct FocusTrace {
@@ -80,9 +81,25 @@ struct FocusTrace {
     private(set) var candidate: OrbitTask?
     var current: FocusItem? { history.first?.last }
     var items: [OrbitTask] {
-        var list = history.filter { $0.task.id != candidate?.id }.prefix(candidate == nil ? 4 : 3).map(\.task)
-        if let candidate { list.append(candidate) }
-        return list
+        guard let first = history.first else { return [] }
+        if let candidate { return [first.task, candidate] }
+        guard history.count > 1 else { return [first.task] }
+        var prior = history[1].task
+        prior.note = history[1].last.source
+        prior.canReturn = true
+        return [first.task, prior]
+    }
+
+    mutating func resume(_ id: Int, at time: Double) {
+        guard history.count > 1, history[1].task.id == id else { return }
+        let item = history[1].last
+        pending = item
+        since = time - 3
+        observe(item, at: time)
+    }
+
+    mutating func discard(_ id: Int) {
+        history.removeAll { $0.task.id == id }
     }
 
     mutating func observe(_ item: FocusItem?, at time: Double) {
@@ -128,15 +145,22 @@ struct FocusTrace {
 
 enum HUDRehearsal {
     static func frame(_ elapsed: Double) -> [OrbitTask] {
-        let pay = OrbitTask(id: 0, name: "确认付款期限", note: "先问财务，能否改为 15 天")
-        let news = OrbitTask(id: 1, name: "校对上线公告", note: "补一张首页截图")
-        let test = OrbitTask(id: 2, name: "等压测结果", note: "第二轮测试中")
-        let deck = OrbitTask(id: 3, name: "准备周五演示", note: "新品提案 · 写开场")
+        var pay = OrbitTask(id: 0, name: "确认付款期限", note: "等财务确认能否改为 15 天")
+        var news = OrbitTask(id: 1, name: "校对上线公告", note: "核对首页配图")
         switch elapsed {
-        case ..<6: return [pay, news, test]
-        case ..<9: return [pay, news, test, OrbitTask(id: 3, name: "周五演示", note: "", candidate: true)]
-        case ..<18: return [deck, pay, news, test]
-        case ..<24: return [OrbitTask(id: 0, name: pay.name, note: "回复采购，确认 15 天账期", resumed: true), news, test, deck]
+        case ..<6: return [pay]
+        case ..<9:
+            news.candidate = true
+            return [pay, news]
+        case ..<17:
+            pay.canReturn = elapsed >= 12
+            pay.note = pay.canReturn ? "财务已回复" : "等财务回复"
+            return [news, pay]
+        case ..<24:
+            pay.resumed = true
+            pay.note = "回复采购，可改为 15 天"
+            news.note = "还差首页配图"
+            return [pay, news]
         default: return []
         }
     }

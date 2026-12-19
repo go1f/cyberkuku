@@ -17,3 +17,7 @@ No camera images, personal calibration data, or machine-specific validation repo
 ## ZCOOL KuaiLe
 
 Background reminders use [ZCOOL KuaiLe](https://github.com/googlefonts/zcool-kuaile). See the [SIL Open Font License](App/Assets/Fonts/OFL.txt).
+
+## Smiley Sans (得意黑)
+
+Kuku-HUD uses the unmodified [Smiley Sans Oblique 2.0.1](https://github.com/atelier-anchor/smiley-sans/releases/tag/v2.0.1) by atelierAnchor, copyright © 2022–2024. The [SIL Open Font License 1.1](App/Assets/Fonts/SmileySans-OFL.txt) is bundled at `Contents/Resources/Fonts/SmileySans-OFL.txt`.

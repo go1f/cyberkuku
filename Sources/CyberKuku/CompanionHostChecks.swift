@@ -30,6 +30,8 @@ enum CompanionHostChecks {
     }
 
     private static func check() async throws {
+        let valid = await WindowReader.check()
+        try require(valid)
         try checkHUD()
         let suite = "cyberkuku.check." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
@@ -192,7 +194,7 @@ enum CompanionHostChecks {
             let rect = HUDLayout.frame(in: screen, left: left)
             try require(screen.contains(rect))
             try require(left ? rect.minX == screen.minX : rect.maxX == screen.maxX)
-            try require(abs(rect.height / screen.height - 0.804) < 0.002)
+            try require(rect.width <= screen.width / 4)
         }
         try require(Interjection.lines("头向左扶正") == ["头向左","扶正"])
         try require(Interjection.lines("放松下颌") == ["放松","下颌"])
@@ -226,13 +228,15 @@ enum CompanionHostChecks {
         pet.present([], text: "头向左扶正")
         try require(hud.message == nil && !hud.panel.isVisible)
         if Bundle.main.bundleURL.pathExtension == "app" {
-            for name in ["0","1","2","3","0r","1r","2r","3r","Nebula"] {
-                try require(Bundle.main.url(forResource:name,withExtension:"png",subdirectory:"Planets") != nil,
-                            "Missing orbital texture: \(name)")
-            }
+            try require(HUDTypography.available)
         }
+        try require(HUDView.lines("确认付款期限") == ["确认","付款期限"])
+        try require(trace.items.last?.canReturn == true)
+        trace.resume(1, at: 17)
+        try require(trace.current == deck && trace.started == 17)
+        try require(HUDRehearsal.frame(14).last?.canReturn == true)
         if let path = ProcessInfo.processInfo.environment["CYBERKUKU_HUD_RENDER"] {
-            let preview = HUDView(items: HUDRehearsal.frame(8), demo: true)
+            let preview = HUDView(items: HUDRehearsal.frame(14), demo: true)
             try NativeViewRender.png(preview, size: HUDLayout.size, to: URL(fileURLWithPath: path))
             let desktop = CGRect(x: 0, y: 0, width: 1280, height: 800)
             let frame = HUDLayout.frame(in: desktop, left: false)
@@ -253,7 +257,7 @@ enum CompanionHostChecks {
                     return true
                 }
                 let full = ZStack {
-                    HUDView(items: HUDRehearsal.frame(8), demo: true, canvas: frame.size,
+                    HUDView(items: HUDRehearsal.frame(14), demo: true, canvas: frame.size,
                             interruption: line, perched: true)
                         .environment(\.colorScheme, scheme)
                         .position(x: frame.midX, y: desktop.height - frame.midY)

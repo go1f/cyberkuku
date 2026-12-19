@@ -18,6 +18,7 @@ protocol CompanionStage: AnyObject {
     func setHUDBubbleSuppressed(_ value: Bool)
     @discardableResult
     func followHUD(center: CGPoint?, left: Bool, emphasis: Bool, scale: CGFloat) -> Bool
+    func hopHUD(returning: Bool)
 }
 
 extension DesktopPetController: CompanionStage {}
