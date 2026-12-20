@@ -167,6 +167,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 enum CyberKukuApp {
     @MainActor static func main() {
+        if CommandLine.arguments.count > 1, ["--hud-record", "--hud-replay", "--hud-check"].contains(CommandLine.arguments[1]) {
+            HUDDiagnosticCLI.run(CommandLine.arguments)
+            return
+        }
         if CommandLine.arguments.contains("--companion-host-check") { CompanionHostChecks.run(); return }
         if CommandLine.arguments.contains("--fullscreen-edge-live-check") { DesktopPetController.liveFullScreenEdgeCheck(); return }
         if let index = CommandLine.arguments.firstIndex(of:"--pet-edge-render"), CommandLine.arguments.count > index+1 {

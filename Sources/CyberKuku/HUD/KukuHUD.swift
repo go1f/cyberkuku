@@ -14,6 +14,7 @@ final class KukuHUD: ObservableObject {
             }
     }
 
+    let diagnostics = HUDDiagnostics()
     private weak var companion: CompanionStage?
     private var interruptionEnd: Task<Void, Never>?
     private var lastEmphasis = -Double.infinity
@@ -41,6 +42,7 @@ final class KukuHUD: ObservableObject {
     @Published private(set) var trusted = false
     @Published var titles = UserDefaults.standard.bool(forKey: "hud.titles") {
         didSet {
+            diagnostics.stop()
             UserDefaults.standard.set(titles, forKey: "hud.titles")
             clear()
         }
@@ -64,9 +66,12 @@ final class KukuHUD: ObservableObject {
             return
         }
         revision += 1
+        let operation = revision
+        diagnostics.event("restore", status:"requested", operation:operation, target:target.id)
         restoring = Task { [weak self, reader] in
             let success = await reader.restore(id:target.id)
             guard let self, !Task.isCancelled else { return }
+            self.diagnostics.event("restore",status:success ? "verified" : "failed", operation:operation, target:target.id)
             self.restoring = nil
             if success { self.trace.resume(target.id, at:ProcessInfo.processInfo.systemUptime) }
             else { self.trace.discard(target.id) }
@@ -115,6 +120,7 @@ final class KukuHUD: ObservableObject {
     }
 
     func stop() {
+        diagnostics.stop()
         companion?.onReminderChanged = { _ in }
         companion?.onHUDInterrupted = {}
         pointerLoop?.cancel()
@@ -352,9 +358,10 @@ private struct HUDSettings: View {
                         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
                     }
                 }
-                Text("关闭时仅区分应用。开启后按相似标题、相同文档或工单号归并。窗口标题需辅助功能授权，可能包含私人信息。切换记录仅留在内存中，停用插件即清空。")
+                Text("关闭时仅区分应用。开启后按相似标题、相同文档或工单号归并。窗口标题需辅助功能授权，可能包含私人信息。日常记录仅留在内存中。手动开启诊断才会保存本机日志。")
                     .font(.callout).foregroundStyle(.secondary)
             }
+            HUDDiagnosticSection(session:hud.diagnostics, titles:hud.titles)
             Section("场景演示") {
                 Button(hud.demo ? "结束演示" : "播放 24 秒演示") { hud.toggleDemo() }
                 Text("体验任务切换、小灰猫插话和回到原任务的过程。使用模拟数据，结束后自动恢复实时显示。")
