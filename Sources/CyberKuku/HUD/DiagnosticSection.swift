@@ -6,31 +6,47 @@ struct HUDDiagnosticSection: View {
     let titles: Bool
 
     var body: some View {
-        Section("诊断") {
-            Text("记录仅保存在本机，超过 24 小时的记录会在清理时删除。\(titles ? "会保存可读的工作标题和控件标签，可能含个人信息。" : "当前未开启窗口标题采集。") 开始后可从菜单栏停止。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            HStack {
-                if session.running {
-                    Button("提前停止") { session.stop() }
-                    Button("标记误判") { session.markMistake() }
-                } else {
-                    Button("记录接下来 15 分钟") { session.start(titles: titles) }
+        Section {
+            DisclosureGroup(
+                isExpanded: Binding(
+                    get: { session.sectionExpanded || session.running },
+                    set: { session.sectionExpanded = $0 }
+                )
+            ) {
+                Text("记录仅保存在本机，超过 24 小时的记录会在清理时删除。\(titles ? "会保存可读的工作标题和控件标签，可能含个人信息。" : "当前未开启窗口标题采集。") 开始后可从菜单栏停止。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack {
+                    if session.running {
+                        Button("提前停止") { session.stop() }
+                        Button("标记误判") { session.markMistake() }
+                    } else {
+                        Button("记录接下来 15 分钟") { session.start(titles: titles) }
+                    }
                 }
-            }
-            .disabled(session.busy)
-            HStack {
-                Button("回放上一次") { session.loadLatest() }
-                    .disabled(session.running)
-                if let file = session.file {
-                    Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+                .disabled(session.busy)
+                HStack {
+                    Button("回放上一次") { session.loadLatest() }
+                        .disabled(session.running)
+                    if let file = session.file {
+                        Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+                    }
+                    Button("清空记录") { session.confirmRemoval = true }
+                        .disabled(session.running)
                 }
-                Button("清空记录") { session.confirmRemoval = true }
-                    .disabled(session.running)
-            }
-            .disabled(session.busy)
-            if !session.status.isEmpty {
-                Text(session.status).font(.caption).foregroundStyle(.secondary)
+                .disabled(session.busy)
+                if !session.status.isEmpty {
+                    Text(session.status).font(.caption).foregroundStyle(.secondary)
+                }
+            } label: {
+                HStack {
+                    Text("开发者与诊断记录")
+                    if session.running {
+                        Text("记录中")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
             }
         }
         .alert("清空诊断记录？", isPresented: $session.confirmRemoval) {

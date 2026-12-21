@@ -14,6 +14,7 @@ struct CompanionArtwork: Identifiable {
 protocol CompanionStage: AnyObject {
     var onReminderChanged: ([String]) -> Void { get set }
     var onHUDInterrupted: () -> Void { get set }
+    var contextMenuProvider: (() -> [NSMenuItem])? { get set }
     var visibleReminderMessages: [String] { get }
     func setHUDBubbleSuppressed(_ value: Bool)
     @discardableResult

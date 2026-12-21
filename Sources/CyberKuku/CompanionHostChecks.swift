@@ -32,11 +32,17 @@ enum CompanionHostChecks {
     private static func check() async throws {
         let valid = await WindowReader.check()
         try require(valid)
-        try checkHUD()
+        let eventSourceValid = ContextEventSource.check()
+        try require(eventSourceValid, "ContextEventSource.check failed")
+        let engineValid = await ContextEngine.check()
+        try require(engineValid, "ContextEngine.check failed")
+        let semanticValid = await SemanticWorker.check()
+        try require(semanticValid, "SemanticWorker.check failed")
+        try await checkHUD()
         let suite = "cyberkuku.check." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        let pureCatalog = Data(#"{"schema":1,"extensions":[{"id":"posture","apiVersion":1},{"id":"test-boat","apiVersion":1},{"id":"unknown","apiVersion":1}]}"#.utf8)
+        let pureCatalog = Data(#"{"schema":1,"extensions":[{"id":"posture","apiVersion":1},{"id":"kuku-hud","apiVersion":1},{"id":"test-boat","apiVersion":1},{"id":"unknown","apiVersion":1}]}"#.utf8)
         let catalog = try ExtensionCatalog.decode(pureCatalog)
         let duplicate = Data(#"{"schema":1,"extensions":[{"id":"posture","apiVersion":1},{"id":"posture","apiVersion":1}]}"#.utf8)
         try require((try? ExtensionCatalog.decode(duplicate)) == nil)
@@ -148,7 +154,7 @@ enum CompanionHostChecks {
         restored.shutdown()
     }
 
-    private static func checkHUD() throws {
+    private static func checkHUD() async throws {
         var trace = FocusTrace()
         let task = FocusItem("预览", "青屿付款期限.pdf")
         let finance = FocusItem("飞书", "青屿付款期限 · 财务确认 - 飞书")
@@ -189,93 +195,135 @@ enum CompanionHostChecks {
         }
         try require(browsers.items.first?.note == "上次停在 Microsoft Edge")
         try require(HUDRehearsal.frame(8).last?.candidate == true && HUDRehearsal.frame(24).isEmpty)
+        try require(HUDRehearsal.snapshot(14).primaryReturn != nil && HUDRehearsal.snapshot(14).recent.count == 2)
+        try require(HUDRehearsal.snapshot(30) == .empty)
         let screen = CGRect(x: -1440, y: 112, width: 1440, height: 873)
+        let richSnap = HUDRehearsal.snapshot(14)
         for left in [true, false] {
-            let rect = HUDLayout.frame(in: screen, left: left)
-            try require(screen.contains(rect))
-            try require(left ? rect.minX == screen.minX : rect.maxX == screen.maxX)
-            try require(rect.width <= screen.width / 4)
+            let orbitRect = HUDLayout.frame(in: screen, left: left)
+            try require(screen.contains(orbitRect))
+            try require(orbitRect.height >= screen.height * 0.88 && orbitRect.width <= screen.width * 0.58)
+            let perchOpen = HUDLayout.companionPerch(phase: .open, left: left, title: "星轨概念回归", taskID: 1)
+            let perchFolded = HUDLayout.companionPerch(phase: .folded, left: left, title: "星轨概念回归", taskID: 1)
+            try require(perchOpen != nil && perchFolded == nil)
+            // 最多 3 项并行（未来 / 当下 / 过去），文字抱在圆圈内
+            let openSpecs = HUDLayout.nodeSpecs(for: richSnap, left: left)
+            try require(openSpecs.count <= 3, "Max 3 parallel tasks allowed, got \(openSpecs.count)")
         }
-        try require(Interjection.lines("头向左扶正") == ["头向左","扶正"])
-        try require(Interjection.lines("放松下颌") == ["放松","下颌"])
-        for phase: OrbitPhase in [.open, .edge, .quiet] {
-            let l = CompanionPerch(phase: phase, left: true, speaking: false)
-            let r = CompanionPerch(phase: phase, left: false, speaking: false)
-            try require(l.center.x + r.center.x == HUDLayout.size.width)
-            try require(l.center.y == r.center.y)
-            try require(screen.contains(l.position(in: HUDLayout.frame(in: screen, left: true))))
-        }
-        let suite = "CyberKuku.Orbit.Check." + UUID().uuidString
+        let samplePast = ContextTask(id: 1, title: "2026 Q4 校对上线公告与灰度排期.pdf", sourceApp: "飞书", canReturn: true)
+        let msg1 = KukuHUD.pastBubbleMessage(for: samplePast, waitingSeconds: 10)
+        let msg2 = KukuHUD.pastBubbleMessage(for: samplePast, waitingSeconds: 180)
+        let msg3 = KukuHUD.pastBubbleMessage(for: samplePast, waitingSeconds: 360)
+        try require(msg1 == "↩ 刚才\n校对上线公告", "Unexpected condensed past bubble: \(msg1)")
+        try require(msg2 == "还记得吗\n校对上线公告", "Unexpected condensed past bubble: \(msg2)")
+        try require(msg3 == "慢慢嚟\n校对上线公告", "Unexpected condensed past bubble: \(msg3)")
+        let polishedPast = ContextTask(id: 2, title: "2026 Q4 非常长的原始窗口标题.pdf", sourceApp: "Google Chrome", canReturn: true, shortTitle: "青屿付款")
+        try require(KukuHUD.pastBubbleMessage(for: polishedPast, waitingSeconds: 5) == "↩ 刚才\n青屿付款", "displayTitle should take precedence in past bubble")
+        try require(HUDLayout.compactTitle("飞书云文档 - 确认海外对账单付款期限", maxUnits: 7.5).count <= 8)
+        let suite = "CyberKuku.HUD.Check." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let pet = DesktopPetController(defaults: defaults, presentsOnScreen: false, coveredDisplays: { [] })
         pet.setEnabled(true)
         defer { pet.shutdown() }
-        let hud = KukuHUD(companion: pet)
+        let hud = KukuHUD(companion: pet, defaults: defaults, coveredDisplays: { [] }, useKeychain: false)
+        try require(hud.trafficMode == .off, "Default traffic mode must be .off for zero unsolicited requests")
+        hud.applyLocalMagpiePreset()
+        try require(hud.modelBaseURL == "http://127.0.0.1:3425/v1" && hud.modelName == "group/bg-worker" && hud.trafficMode == .smart)
+        hud.openPayloadPreview()
+        try require(hud.showPayloadPreview && hud.previewPayloadText.contains("group/bg-worker") && !hud.previewPayloadText.contains("Bearer"))
+        hud.showPayloadPreview = false
+        hud.trafficMode = .off
         hud.start()
+        try require(pet.contextMenuProvider != nil)
+        try require(!hud.statusSubmenu.items.isEmpty)
+        try require(hud.phase == .folded && !hud.isOrbitVisible)
         hud.toggleDemo()
-        try require(hud.panel.isVisible && hud.panel.ignoresMouseEvents && !hud.panel.isKeyWindow)
-        pet.present([], text: "双肩放平")
-        try require(hud.message == "双肩放平" && pet.visibleReminderMessages == ["双肩放平"])
-        pet.present([], text: "双肩放平")
-        try require(hud.message == "双肩放平")
-        pet.hideBubbles()
-        try require(hud.message == nil)
-        pet.present([], text: "放松下颌")
-        try require(hud.message == nil && pet.visibleReminderMessages == ["放松下颌"])
+        try require(hud.demo && hud.phase == .open && hud.isOrbitVisible)
+        try require(hud.panel.ignoresMouseEvents && !hud.panel.canBecomeKey && !hud.panel.isKeyWindow)
+        hud.foldOrbit()
+        try require(hud.phase == .folded)
+        hud.toggleDemo()
+        // 核验 V1.9 语义模型端到端（可选回环 Mock 环境变量）与用户纠偏状态一致性
+        if let mockURL = ProcessInfo.processInfo.environment["CYBERKUKU_SEMANTIC_MOCK_URL"] {
+            let mockCfg = SemanticServiceConfig(baseURL: mockURL, model: "mock-v19", trafficMode: .unlimited)
+            let conn = await hud.semantic.testConnection(config: mockCfg, apiKey: "")
+            try require(conn.ok, "Mock semantic connection failed: \(conn.summary)")
+            try require(conn.summary.contains("青屿付款"), "Unexpected mock connection summary: \(conn.summary)")
+
+            // 端到端链路：ContextEngine 产生两项跨应用任务 → SemanticWorker 异步回环请求 → 归并并产出短标题「青屿付款」
+            let liveEngine = ContextEngine(selfPID: -1, selfBundleID: "test.self")
+            _ = await liveEngine.observeSignal(ContextSignal(timestamp: 0, pid: 101, appName: "DSH", windowTitle: "确认青屿付款条款", trigger: .activation))
+            _ = await liveEngine.observeSignal(ContextSignal(timestamp: 3, pid: 101, appName: "DSH", windowTitle: "确认青屿付款条款", trigger: .heartbeat))
+            _ = await liveEngine.observeSignal(ContextSignal(timestamp: 5, pid: 102, appName: "Google Chrome", windowTitle: "青屿合同原文.pdf", trigger: .activation))
+            let beforeMerge = await liveEngine.observeSignal(ContextSignal(timestamp: 8, pid: 102, appName: "Google Chrome", windowTitle: "青屿合同原文.pdf", trigger: .heartbeat))
+            try require(beforeMerge.current != nil && beforeMerge.primaryReturn != nil, "Expected two tasks before semantic merge")
+
+            let worker = SemanticWorker()
+            await worker.updateConfig(mockCfg, apiKey: "")
+            let merged: (SemanticJudgment?, SemanticUsageStats) = await withCheckedContinuation { cont in
+                Task {
+                    await worker.submit(snapshot: beforeMerge, signal: nil) { judgment, stats in
+                        cont.resume(returning: (judgment, stats))
+                    }
+                }
+            }
+            try require(merged.0?.relation == .sameAsTask && merged.0?.shortTitle == "青屿付款", "Unexpected worker submit judgment: \(String(describing: merged.0))")
+            try require(merged.1.requestCount == 1 && merged.1.promptTokens == 195 && merged.1.completionTokens == 28, "Unexpected usage stats: \(merged.1)")
+            let afterMerge = await liveEngine.applySemanticJudgment(merged.0!)
+            try require(afterMerge.current?.displayTitle == "青屿付款" && afterMerge.primaryReturn == nil, "Cross-app merge should unify tasks under 青屿付款")
+        }
+        // 核验用户纠偏（刚才判断错了 → 刚才那件已经做完了）
+        let corrEngine = ContextEngine(selfPID: -1, selfBundleID: "test.self")
+        _ = await corrEngine.observeSignal(ContextSignal(timestamp: 0, pid: 201, appName: "飞书", windowTitle: "上线公告", trigger: .activation))
+        _ = await corrEngine.observeSignal(ContextSignal(timestamp: 3, pid: 201, appName: "飞书", windowTitle: "上线公告", trigger: .heartbeat))
+        _ = await corrEngine.observeSignal(ContextSignal(timestamp: 5, pid: 202, appName: "Xcode", windowTitle: "修登录跳转", trigger: .activation))
+        let beforeCorr = await corrEngine.observeSignal(ContextSignal(timestamp: 8, pid: 202, appName: "Xcode", windowTitle: "修登录跳转", trigger: .heartbeat))
+        try require(beforeCorr.primaryReturn != nil)
+        let afterCorr = await corrEngine.applyUserCorrection(.pastCompleted, at: 9)
+        try require(afterCorr.primaryReturn == nil && afterCorr.current?.title == "修登录跳转")
+        if let dir = ProcessInfo.processInfo.environment["CYBERKUKU_HUD_SETTINGS_RENDER"] {
+            let hostView = NSHostingView(rootView: HUDSettings(hud: hud))
+            let win = NSWindow(
+                contentRect: NSRect(x: -4000, y: -4000, width: 580, height: 780),
+                styleMask: [.titled, .closable],
+                backing: .buffered,
+                defer: false
+            )
+            win.contentView = hostView
+            win.orderFront(nil)
+            hostView.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(120))
+            hostView.layoutSubtreeIfNeeded()
+            if let bitmap = hostView.bitmapImageRepForCachingDisplay(in: hostView.bounds) {
+                hostView.cacheDisplay(in: hostView.bounds, to: bitmap)
+                try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir))
+            }
+            win.orderOut(nil)
+        }
         hud.stop()
         try require(!hud.panel.isVisible)
-        pet.present([], text: "头向左扶正")
-        try require(hud.message == nil && !hud.panel.isVisible)
-        if Bundle.main.bundleURL.pathExtension == "app" {
-            try require(HUDTypography.available)
-        }
-        try require(HUDView.lines("确认付款期限") == ["确认","付款期限"])
-        try require(trace.items.last?.canReturn == true)
-        trace.resume(1, at: 17)
-        try require(trace.current == deck && trace.started == 17)
-        try require(HUDRehearsal.frame(14).last?.canReturn == true)
+        try require(pet.contextMenuProvider == nil)
         if let path = ProcessInfo.processInfo.environment["CYBERKUKU_HUD_RENDER"] {
-            let preview = HUDView(items: HUDRehearsal.frame(14), demo: true)
-            try NativeViewRender.png(preview, size: HUDLayout.size, to: URL(fileURLWithPath: path))
-            let desktop = CGRect(x: 0, y: 0, width: 1280, height: 800)
-            let frame = HUDLayout.frame(in: desktop, left: false)
-            // Composite the real AppKit companion only for offscreen review.
-            // Production always uses its interactive panel, never an image in HUDView.
-            for (suffix, line, scheme): (String, String?, ColorScheme) in [
-                ("full",nil,.light), ("comic","双肩放平",.light), ("night",nil,.dark),
-                ("turn","头向右扶正",.dark)
-            ] {
-                let perch = CompanionPerch(phase: .open, left: false, speaking: line != nil)
-                let scale = frame.height / HUDLayout.size.height * perch.scale
-                let center = perch.position(in: frame)
-                let petSize = PetPlacement.companionSize.applying(.init(scaleX: scale, y: scale))
-                let cat = CatCompanionView(frame: CGRect(origin: .zero, size: petSize))
-                cat.face(true, animated: false)
-                let image = NSImage(size: petSize, flipped: false) { _ in
-                    cat.draw(cat.bounds)
-                    return true
-                }
-                let full = ZStack {
-                    HUDView(items: HUDRehearsal.frame(14), demo: true, canvas: frame.size,
-                            interruption: line, perched: true)
-                        .environment(\.colorScheme, scheme)
-                        .position(x: frame.midX, y: desktop.height - frame.midY)
-                    Image(nsImage: image).resizable().frame(width: petSize.width,height: petSize.height)
-                        .position(x: center.x, y: desktop.height - center.y)
-                }
-                try NativeViewRender.png(full, size: desktop.size, to: URL(fileURLWithPath: path + "." + suffix + ".png"))
+            let demoSnap = HUDRehearsal.snapshot(14)
+            let preview = HUDOrbitView(
+                snapshot: demoSnap,
+                left: false,
+                demo: true,
+                animateStars: false
+            )
+            try NativeViewRender.png(preview, size: HUDLayout.baseSize, to: URL(fileURLWithPath: path))
+            let pair = HStack(spacing: 16) {
+                preview
+                    .frame(width: HUDLayout.baseSize.width, height: HUDLayout.baseSize.height)
+                    .padding(16)
+                    .background(Color.white)
+                preview
+                    .frame(width: HUDLayout.baseSize.width, height: HUDLayout.baseSize.height)
+                    .padding(16)
+                    .background(Color(red: 0.11, green: 0.115, blue: 0.13))
             }
-            let pair = HStack(spacing: 0) {
-                ForEach([ColorScheme.light, .dark], id: \.self) { scheme in
-                    preview.padding(24)
-                        .background(LinearGradient(colors: scheme == .dark ? [.black, .gray] : [.white, Color(white: 0.82)],
-                                                   startPoint: .topLeading, endPoint: .bottomTrailing))
-                        .environment(\.colorScheme, scheme)
-                }
-            }
-            let size = CGSize(width: (HUDLayout.size.width + 48) * 2, height: HUDLayout.size.height + 48)
-            try NativeViewRender.png(pair, size: size, to: URL(fileURLWithPath: path + ".pair.png"))
+            try NativeViewRender.png(pair, size: CGSize(width: (HUDLayout.baseSize.width + 32) * 2 + 16, height: HUDLayout.baseSize.height + 32), to: URL(fileURLWithPath: path + ".pair.png"))
         }
     }
 }

@@ -10,3 +10,4 @@ docs/validation/
 release/
 
 .build-*/
+memory/

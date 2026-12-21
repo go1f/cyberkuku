@@ -11,6 +11,7 @@ final class HUDDiagnostics: NSObject, ObservableObject {
     @Published var confirmRemoval = false
     @Published var replayIndex = 0
     @Published var replay: HUDReplay?
+    @Published var sectionExpanded = false
 
     private let store = DiagnosticStore()
     private let probe = DiagnosticProbe()

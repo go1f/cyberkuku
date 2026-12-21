@@ -16,6 +16,10 @@ struct PetMenuPresentation: Equatable {
     var onVisibilityChanged: () -> Void = {}
     var onReminderChanged: ([String]) -> Void = { _ in }
     var onHUDInterrupted: () -> Void = {}
+    var contextMenuProvider: (() -> [NSMenuItem])? {
+        get { catView?.onContextMenu }
+        set { catView?.onContextMenu = newValue }
+    }
     private(set) var visibleReminderMessages: [String] = []
     private var hudBubbleSuppressed = false
     // The same panel flies to the task. Its temporary frame never becomes
@@ -326,12 +330,16 @@ struct PetMenuPresentation: Equatable {
     }
     private func ensureTimer() {
         ensureProximityTimer()
-        guard allowsDisplay && (suppressed && !fullScreenPinned ? (edgeTravel != nil || catView.isAnimating) : (enabled || catView.isAnimating)) else { timer?.invalidate(); timer = nil; return }
-        let rate = catView.isAnimating || edgeTravel != nil || hudFlight != nil ? 60.0 : 15.0
+        let bubbleInflating = bubbles.values.contains { !$0.1.finishedInflating }
+        guard allowsDisplay && (suppressed && !fullScreenPinned ? (edgeTravel != nil || catView.isAnimating) : (enabled || catView.isAnimating || bubbleInflating)) else { timer?.invalidate(); timer = nil; return }
+        let rate = catView.isAnimating || edgeTravel != nil || hudFlight != nil || bubbleInflating ? 60.0 : 15.0
         guard timer == nil || timerRate != rate else { return }
         timer?.invalidate(); timerRate = rate
-        timer = Timer.scheduledTimer(withTimeInterval:1/rate,repeats:true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
-        if let timer { RunLoop.main.add(timer,forMode:.common) }
+        let nextTimer = Timer.scheduledTimer(withTimeInterval:1/rate,repeats:true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
+        // 60Hz 动画阶段禁用系统 Timer 聚合漂移，彻底消除微掉帧
+        nextTimer.tolerance = rate >= 60.0 ? 0 : 0.012
+        timer = nextTimer
+        RunLoop.main.add(nextTimer,forMode:.common)
     }
     private func tick() {
         let now = ProcessInfo.processInfo.systemUptime
@@ -381,6 +389,7 @@ struct PetMenuPresentation: Equatable {
         let messages = items.compactMap { !$0.2 && !$0.3 ? $0.1 : nil }
         publishReminders(messages)
         showBubblesIfNeeded()
+        ensureTimer()
     }
     private func publishReminders(_ messages: [String]) {
         guard visibleReminderMessages != messages else { return }
@@ -565,7 +574,8 @@ struct PetMenuPresentation: Equatable {
     private func advanceFlight(at now: Double) {
         guard let flight = hudFlight, !catView.isPressed else { return }
         let p = reduced ? 1 : min(1, max(0, (now - flight.began) / flight.duration))
-        let t = p * p * (3 - 2 * p)
+        // 五次平滑缓动（quintic smootherstep）：起步更柔、落地无急刹感
+        let t = p * p * p * (p * (p * 6 - 15) + 10)
         if p >= 1 {
             hudFlight = nil
             if hudTarget == nil { hudHome = nil }
@@ -596,8 +606,8 @@ struct PetMenuPresentation: Equatable {
         if frame.size == cat.frame.size {
             cat.setFrameOrigin(frame.origin)
         } else {
+            cat.setFrame(frame, display: false)
             catView.needsDisplay = true
-            cat.setFrame(frame, display: true)
         }
         if !hudBubbleSuppressed && !bubbles.isEmpty { layout() }
     }
@@ -771,6 +781,7 @@ final class CatCompanionView: NSView {
     var isPressed: Bool { pressed }
     var hasPendingClick: Bool { singleClickWork != nil }
     var onHide: (() -> Void)?
+    var onContextMenu: (() -> [NSMenuItem])?
     var onInteraction: () -> Void = {}
     private var singleClickWork: DispatchWorkItem?
     private var down = NSPoint.zero
@@ -1070,10 +1081,17 @@ final class CatCompanionView: NSView {
         pressed = false; dragging = false; interactionChanged()
     }
     override func rightMouseDown(with event:NSEvent) {
-        guard onHide != nil else { return }
+        let extra = onContextMenu?() ?? []
+        guard onHide != nil || !extra.isEmpty else { return }
         cancelPendingClick(); pressed = true; interactionChanged()
-        let menu = NSMenu(); let item = NSMenuItem(title:"隐藏" + artwork.title + "（可从菜单栏找回）",action:#selector(hidePet),keyEquivalent:"")
-        item.target = self; menu.addItem(item); NSMenu.popUpContextMenu(menu,with:event,for:self)
+        let menu = NSMenu()
+        for item in extra { menu.addItem(item) }
+        if onHide != nil {
+            if !extra.isEmpty { menu.addItem(.separator()) }
+            let item = NSMenuItem(title:"隐藏" + artwork.title + "（可从菜单栏找回）",action:#selector(hidePet),keyEquivalent:"")
+            item.target = self; menu.addItem(item)
+        }
+        NSMenu.popUpContextMenu(menu,with:event,for:self)
         pressed = false; interactionChanged()
     }
     @objc private func hidePet() { onHide?() }
@@ -1219,11 +1237,33 @@ private final class ComicBubbleView: NSView {
                              "头向右扶正": ["头向右", "扶正"],
                              "手离开嘴唇": ["手离开", "嘴唇"],
                              "手离开嘴巴": ["手离开", "嘴巴"]]
-            lines = preferred[text] ?? text.split(whereSeparator: \.isNewline).flatMap { line in
-                let characters = Array(line.trimmingCharacters(in: .whitespaces))
-                return stride(from: 0, to: characters.count, by: 8).map { start in
-                    String(characters[start..<min(start + 8, characters.count)])
+            let maxLineWidth: CGFloat = 132 // 约 9 个汉字或 16 个英文字符，按真实字宽换行，不再机械 8 字腰斩
+            lines = preferred[text] ?? text.split(whereSeparator: \.isNewline).flatMap { rawLine -> [String] in
+                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                guard !trimmed.isEmpty else { return [] }
+                if (trimmed as NSString).size(withAttributes: Self.ink).width <= maxLineWidth {
+                    return [trimmed]
                 }
+                var result: [String] = []
+                var current = ""
+                for ch in trimmed {
+                    let candidate = current + String(ch)
+                    if !current.isEmpty,
+                       (candidate as NSString).size(withAttributes: Self.ink).width > maxLineWidth {
+                        if let spaceIdx = current.lastIndex(of: " "),
+                           current.distance(from: current.startIndex, to: spaceIdx) >= 3 {
+                            result.append(String(current[..<spaceIdx]).trimmingCharacters(in: .whitespaces))
+                            current = String(current[current.index(after: spaceIdx)...]) + String(ch)
+                        } else {
+                            result.append(current)
+                            current = String(ch)
+                        }
+                    } else {
+                        current = candidate
+                    }
+                }
+                if !current.isEmpty { result.append(current) }
+                return result
             }
             let widest = lines.map { ($0 as NSString).size(withAttributes: Self.ink).width }.max() ?? 0
             let height = CGFloat(lines.count) * (Self.lineHeight + Self.lineGap) - Self.lineGap

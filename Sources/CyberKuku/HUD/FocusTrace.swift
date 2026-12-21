@@ -1,7 +1,7 @@
 import Foundation
 
 /// The window is evidence, never the task identifier.
-struct FocusItem: Equatable {
+struct FocusItem: Equatable, Sendable {
     let source: String
     let subject: String
 
@@ -58,7 +58,7 @@ struct FocusItem: Equatable {
     }
 }
 
-struct OrbitTask: Identifiable, Equatable {
+struct OrbitTask: Identifiable, Equatable, Sendable {
     let id: Int
     let name: String
     var note: String
@@ -162,6 +162,143 @@ enum HUDRehearsal {
             news.note = "还差首页配图"
             return [pay, news]
         default: return []
+        }
+    }
+
+    static func snapshot(_ elapsed: Double) -> ContextSnapshot {
+        let payIdle = ContextTask(
+            id: 0,
+            title: "确认付款期限",
+            sourceApp: "飞书",
+            detail: "等财务确认能否改为 15 天"
+        )
+        let payReturn = ContextTask(
+            id: 0,
+            title: "确认付款期限",
+            sourceApp: "飞书",
+            detail: "财务已回复",
+            canReturn: true
+        )
+        let payResumed = ContextTask(
+            id: 0,
+            title: "确认付款期限",
+            sourceApp: "飞书",
+            detail: "上次停在 飞书 · 回复采购，可改为 15 天",
+            isResumed: true
+        )
+
+        let newsCandidate = ContextTask(
+            id: 1,
+            title: "校对上线公告",
+            sourceApp: "飞书云文档",
+            detail: "核对首页配图",
+            isCandidate: true
+        )
+        let newsCurrent = ContextTask(
+            id: 1,
+            title: "校对上线公告",
+            sourceApp: "飞书云文档",
+            detail: "核对首页配图"
+        )
+        let newsReturn = ContextTask(
+            id: 1,
+            title: "校对上线公告",
+            sourceApp: "飞书云文档",
+            detail: "还差首页配图",
+            canReturn: true
+        )
+
+        let deckCurrent = ContextTask(
+            id: 2,
+            title: "修改周五演示",
+            sourceApp: "Keynote",
+            detail: "补充季度数据页"
+        )
+        let deckReturn = ContextTask(
+            id: 2,
+            title: "修改周五演示",
+            sourceApp: "Keynote",
+            detail: "补充季度数据页",
+            canReturn: true
+        )
+
+        let feedbackCurrent = ContextTask(
+            id: 3,
+            title: "整理面试反馈",
+            sourceApp: "Safari",
+            detail: "汇总二面评分"
+        )
+        let feedbackReturn = ContextTask(
+            id: 3,
+            title: "整理面试反馈",
+            sourceApp: "Safari",
+            detail: "汇总二面评分",
+            canReturn: true
+        )
+
+        switch elapsed {
+        case ..<4:
+            return ContextSnapshot(
+                revision: 1,
+                current: payIdle,
+                primaryReturn: nil,
+                recent: [],
+                candidate: nil,
+                justInterrupted: false,
+                isDemo: true
+            )
+        case ..<7:
+            return ContextSnapshot(
+                revision: 2,
+                current: payIdle,
+                primaryReturn: nil,
+                recent: [],
+                candidate: newsCandidate,
+                justInterrupted: false,
+                isDemo: true
+            )
+        case ..<12:
+            return ContextSnapshot(
+                revision: 3,
+                current: newsCurrent,
+                primaryReturn: payReturn,
+                recent: [],
+                candidate: nil,
+                justInterrupted: true,
+                isDemo: true
+            )
+        case ..<17:
+            return ContextSnapshot(
+                revision: 4,
+                current: deckCurrent,
+                primaryReturn: newsReturn,
+                recent: [payReturn, feedbackReturn],
+                candidate: nil,
+                justInterrupted: true,
+                isDemo: true
+            )
+        case ..<21:
+            return ContextSnapshot(
+                revision: 5,
+                current: feedbackCurrent,
+                primaryReturn: deckReturn,
+                recent: [newsReturn, payReturn],
+                candidate: nil,
+                justInterrupted: true,
+                isDemo: true
+            )
+        case ..<26:
+            return ContextSnapshot(
+                revision: 6,
+                current: payResumed,
+                primaryReturn: newsReturn,
+                recent: [deckReturn, feedbackReturn],
+                candidate: nil,
+                justInterrupted: false,
+                isDemo: true
+            )
+        default:
+            return .empty
         }
     }
 }
