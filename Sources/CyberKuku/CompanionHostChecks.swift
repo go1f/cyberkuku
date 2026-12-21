@@ -38,6 +38,9 @@ enum CompanionHostChecks {
         try require(engineValid, "ContextEngine.check failed")
         let semanticValid = await SemanticWorker.check()
         try require(semanticValid, "SemanticWorker.check failed")
+        try require(MotionCoordinator.check(), "MotionCoordinator.check failed")
+        try require(PostureExtension.registration.builtIn && PostureExtension.registration.symbol == "figure.seated.side")
+        try require(KukuHUD.registration.builtIn && KukuHUD.registration.symbol == "sparkles")
         try await checkHUD()
         let suite = "cyberkuku.check." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
@@ -151,7 +154,74 @@ enum CompanionHostChecks {
         try require(restored.appearance.selectedID == "test-boat" && restored.extensions.installed[posture.id] == false)
         restored.extensions.setEnabled(false, for: boat.id)
         try require(restored.availableArtwork.map(\.id) == ["cat"] && restored.appearance.selectedID == "cat")
+        let firstQuip = restored.currentCompanionQuip
+        restored.petCompanionInSettings()
+        try require(restored.currentCompanionQuip != firstQuip, "Petting companion should advance quip")
         restored.shutdown()
+
+        // V2.0 离线内置插件直开核验（远程商店失败时仍可秒启内置插件）
+        let offlineSuite = "cyberkuku.offline." + UUID().uuidString
+        let offlineDefaults = UserDefaults(suiteName: offlineSuite)!
+        defer { offlineDefaults.removePersistentDomain(forName: offlineSuite) }
+        let offlineHUD = KukuHUD.registration
+        let offlinePosture = ExtensionRegistration(
+            id: posture.id, title: posture.title, detail: posture.detail, symbol: posture.symbol, builtIn: true,
+            activate: posture.activate
+        )
+        let offlineHost = CompanionHost(
+            registrations: [offlinePosture, offlineHUD],
+            defaults: offlineDefaults,
+            presentsOnScreen: false,
+            fetchCatalog: { throw ExtensionCatalog.CatalogError.unavailable }
+        )
+        await offlineHost.extensions.requestCatalog()?.value
+        try require(offlineHost.extensions.catalogStatus == .failed)
+        try require(offlineHost.extensions.availableBuiltInEntries.map(\.id) == ["posture", "kuku-hud"])
+        offlineHost.extensions.installAndEnable("kuku-hud")
+        try require(offlineHost.extensions.installed["kuku-hud"] == true && offlineHost.extensions.active["kuku-hud"] != nil)
+        try require(offlineHost.extensions.availableBuiltInEntries.map(\.id) == ["posture"])
+        if let path = ProcessInfo.processInfo.environment["CYBERKUKU_V2_RENDER_DIR"] {
+            let folder = URL(fileURLWithPath: path, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            offlineHost.showSettings()
+            if let win = offlineHost.settingsWindow {
+                win.setContentSize(NSSize(width: 780, height: 640))
+                for (page, name) in [
+                    (CompanionHost.SettingsPage.companion, "v2-companion"),
+                    (.extensions, "v2-extensions"),
+                    (.configuration("kuku-hud"), "v2-kuku-hud")
+                ] {
+                    offlineHost.settingsPage = page
+                    try await Task.sleep(for: .milliseconds(120))
+                    if let view = win.contentView {
+                        view.layoutSubtreeIfNeeded()
+                        if let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                            view.cacheDisplay(in: view.bounds, to: bitmap)
+                            try bitmap.representation(using: .png, properties: [:])?
+                                .write(to: folder.appendingPathComponent(name + ".png"))
+                        }
+                    }
+                }
+            }
+            let monModel = DiagnosticModel(demo: true)
+            let monDesktop = DesktopCoordinator(model: monModel)
+            let monView = NSHostingView(rootView: MonitorWindowView(model: monModel, desktop: monDesktop))
+            let monWin = NSWindow(contentRect: NSRect(x: -4000, y: -4000, width: 780, height: 540),
+                                  styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            monWin.contentView = monView
+            monWin.orderFront(nil)
+            try await Task.sleep(for: .milliseconds(120))
+            monView.layoutSubtreeIfNeeded()
+            if let bitmap = monView.bitmapImageRepForCachingDisplay(in: monView.bounds) {
+                monView.cacheDisplay(in: monView.bounds, to: bitmap)
+                try bitmap.representation(using: .png, properties: [:])?
+                    .write(to: folder.appendingPathComponent("v2-monitor.png"))
+            }
+            monWin.orderOut(nil)
+            monDesktop.shutdown()
+            monModel.shutdown()
+        }
+        offlineHost.shutdown()
     }
 
     private static func checkHUD() async throws {

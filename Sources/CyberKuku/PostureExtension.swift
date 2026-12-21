@@ -11,7 +11,8 @@ enum PostureExtension {
         ExtensionRegistration(
             id: id, title: title,
             detail: "用本机摄像头观察坐姿，通过桌面伙伴提醒。",
-            symbol: "figure.seated.side"
+            symbol: "figure.seated.side",
+            builtIn: true
         ) { context in
             let model = DiagnosticModel()
             let desktop = DesktopCoordinator(model: model, output: context.bubbles)

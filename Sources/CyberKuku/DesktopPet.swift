@@ -39,7 +39,9 @@ struct PetMenuPresentation: Equatable {
     private let cat = PassivePanel(contentRect:NSRect(origin:.zero,size:PetPlacement.companionSize),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
     private var bubbles: [String:(PassivePanel,ComicBubbleView)] = [:]
     private var order: [String] = []
-    private var timer: Timer?, environmentTimer: Timer?, proximityTimer: Timer?
+    private var motion: MotionCoordinator!
+    private var environmentTimer: Timer?, proximityTimer: Timer?
+    private var isMotionTimerRunning: Bool { motion.isRunning }
     private var hoverPeeking = false, peekReturning = false, peekArmed = true
     private var foldedAnchor: CGRect?, peekLeaveAt: Double?
     private var peekGeneration = 0
@@ -64,7 +66,7 @@ struct PetMenuPresentation: Equatable {
     private var edgeTravel: EdgeTravel?
     private var fullScreenGeneration = 0
     private var automaticEdge: PetEdge?
-    private var timerRate = 0.0, lastPaint = 0.0
+    private var lastPaint = 0.0
     private var enabled = false, placed = false, suppressed = false, dragging = false
     private var hidden: Bool
     private var manuallyShown: Bool
@@ -106,6 +108,10 @@ struct PetMenuPresentation: Equatable {
         if allowsHiding { catView.onHide = { [weak self] in self?.hideByUser() } }
         catView.onInteraction = { [weak self] in self?.updateRotation(); self?.ensureTimer() }
         cat.contentView = catView
+        motion = MotionCoordinator { [weak self] now in
+            self?.tick(at: now)
+        }
+        motion.attach(to: catView)
         screenObserver = NotificationCenter.default.addObserver(forName:NSApplication.didChangeScreenParametersNotification,object:nil,queue:.main) { [weak self] _ in
             MainActor.assumeIsolated { guard let self else { return }
                 self.interruptHUD()
@@ -143,7 +149,7 @@ struct PetMenuPresentation: Equatable {
         if manuallyShown && !hidden { refreshVisibility() }
     }
     deinit {
-        timer?.invalidate(); environmentTimer?.invalidate(); proximityTimer?.invalidate()
+        environmentTimer?.invalidate(); proximityTimer?.invalidate()
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         for observer in sessionObservers { DistributedNotificationCenter.default().removeObserver(observer) }
@@ -278,9 +284,9 @@ struct PetMenuPresentation: Equatable {
         }
         showCat(); updateRotation(); ensureTimer()
     }
-    private func advanceEdgeTravel() {
+    private func advanceEdgeTravel(at now: Double = ProcessInfo.processInfo.systemUptime) {
         guard let travel = edgeTravel else { return }
-        let p = min(1,max(0,(ProcessInfo.processInfo.systemUptime-travel.began)/0.28)), eased = p*p*(3-2*p)
+        let p = min(1,max(0,(now-travel.began)/0.28)), eased = p*p*(3-2*p)
         cat.setFrameOrigin(CGPoint(x:travel.start.x+(travel.end.x-travel.start.x)*eased,y:travel.start.y+(travel.end.y-travel.start.y)*eased))
         if let screen = screenForCat() { catView.face(behavior.updateFacing(centerX:cat.frame.midX,screen:screen.frame),animated:!reduced) }
         if p>=1 {
@@ -331,20 +337,19 @@ struct PetMenuPresentation: Equatable {
     private func ensureTimer() {
         ensureProximityTimer()
         let bubbleInflating = bubbles.values.contains { !$0.1.finishedInflating }
-        guard allowsDisplay && (suppressed && !fullScreenPinned ? (edgeTravel != nil || catView.isAnimating) : (enabled || catView.isAnimating || bubbleInflating)) else { timer?.invalidate(); timer = nil; return }
-        let rate = catView.isAnimating || edgeTravel != nil || hudFlight != nil || bubbleInflating ? 60.0 : 15.0
-        guard timer == nil || timerRate != rate else { return }
-        timer?.invalidate(); timerRate = rate
-        let nextTimer = Timer.scheduledTimer(withTimeInterval:1/rate,repeats:true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
-        // 60Hz 动画阶段禁用系统 Timer 聚合漂移，彻底消除微掉帧
-        nextTimer.tolerance = rate >= 60.0 ? 0 : 0.012
-        timer = nextTimer
-        RunLoop.main.add(nextTimer,forMode:.common)
+        let shouldRun = allowsDisplay && (suppressed && !fullScreenPinned
+            ? (edgeTravel != nil || catView.isAnimating)
+            : (enabled || catView.isAnimating || hudFlight != nil || bubbleInflating))
+        guard shouldRun else {
+            motion.setActive(false, highRefresh: false)
+            return
+        }
+        let highRefresh = catView.isAnimating || edgeTravel != nil || hudFlight != nil || bubbleInflating
+        motion.setActive(true, highRefresh: highRefresh)
     }
-    private func tick() {
-        let now = ProcessInfo.processInfo.systemUptime
+    private func tick(at now: Double = ProcessInfo.processInfo.systemUptime) {
         advanceFlight(at: now)
-        advanceEdgeTravel()
+        advanceEdgeTravel(at: now)
         updateRotation()
         if behavior.rotate(at:now,delay:Double.random(in:30...60),using:&rng) {
             catView.changePose(behavior.pose,animated:!reduced)
@@ -433,7 +438,7 @@ struct PetMenuPresentation: Equatable {
         interruptHUD()
         cancelHoverPeek(); cancelInteractions(); catView.finishAnimations()
         if suppressed && !fullScreenPinned && !hoverPeeking && !peekReturning { settleFullScreenCompact() }
-        timer?.invalidate(); timer = nil; environmentTimer?.invalidate(); environmentTimer = nil; proximityTimer?.invalidate(); proximityTimer = nil
+        motion.stop(); environmentTimer?.invalidate(); environmentTimer = nil; proximityTimer?.invalidate(); proximityTimer = nil
         cat.orderOut(nil); clearBubbleWindows(); updateRotation()
     }
     private func restore() {
@@ -1503,8 +1508,9 @@ extension DesktopPetController {
         precondition(controller.behavior.edge == nil && muted == 0 && controller.bubbles.count == 1)
         controller.catView.onClick(); precondition(muted == 1)
         controller.catView.onDoubleClick(); precondition(opened == 2 && muted == 1)
+        precondition(MotionCoordinator.check())
         precondition(prefs.string(forKey:"desktopPet.edge") == nil)
-        return ["HUD reuses the desktop panel and restores placement", "HUD interruption retains speech without re-triggering it", "HUD respects fullscreen and manual folds", "folded hit region matches the fixed edge entry", "folding hides bubbles without muting", "folded double click opens without expanding or muting", "full-screen suppression preserves folded intent and anchor", "full-screen exit does not replay bubbles", "interrupted press is cancelled without a stuck rotation pause", "folded single click unfolds and restores fresh alerts without muting", "expanded click gestures are preserved", "edge preference clears when unfolded (isolated preferences)"]
+        return ["motion coordinator validates display link fallback, refresh switching and deinit cleanup", "HUD reuses the desktop panel and restores placement", "HUD interruption retains speech without re-triggering it", "HUD respects fullscreen and manual folds", "folded hit region matches the fixed edge entry", "folding hides bubbles without muting", "folded double click opens without expanding or muting", "full-screen suppression preserves folded intent and anchor", "full-screen exit does not replay bubbles", "interrupted press is cancelled without a stuck rotation pause", "folded single click unfolds and restores fresh alerts without muting", "expanded click gestures are preserved", "edge preference clears when unfolded (isolated preferences)"]
     }
 }
 
@@ -1523,17 +1529,17 @@ extension DesktopPetController {
         precondition(!controller.enabled && controller.manuallyShown && !controller.hidden && controller.placed)
         precondition(controller.behavior.edge == nil && controller.menuPresentation.action == "隐藏小灰猫")
         precondition(controller.menuPresentation.detail == "小灰猫：已显示（静止）")
-        precondition(controller.menuPresentation.check == .on && controller.timer == nil)
+        precondition(controller.menuPresentation.check == .on && !controller.isMotionTimerRunning)
         controller.setEnabled(false); precondition(controller.menuPresentation.canHide)
         controller.fold(.right,screen:screen); controller.catView.finishAnimations(); controller.tick()
         precondition(controller.menuPresentation.action == "展开小灰猫" && controller.menuPresentation.check == .mixed)
         controller.toggleVisibility(); controller.catView.finishAnimations(); controller.tick()
         precondition(controller.behavior.edge == nil && controller.menuPresentation.check == .on)
         controller.suspendAppearance(.screenLocked)
-        precondition(!controller.allowsDisplay && controller.timer == nil && controller.environmentTimer == nil)
+        precondition(!controller.allowsDisplay && !controller.isMotionTimerRunning && controller.environmentTimer == nil)
         controller.showByUser(); precondition(!controller.allowsDisplay)
         controller.resumeAppearance(.screenLocked); controller.catView.finishAnimations(); controller.tick()
-        precondition(controller.allowsDisplay && controller.menuPresentation.canHide && controller.timer == nil)
+        precondition(controller.allowsDisplay && controller.menuPresentation.canHide && !controller.isMotionTimerRunning)
         controller.applySuppression(true)
         precondition(controller.menuPresentation.check == .mixed && controller.menuPresentation.detail.contains("全屏"))
         controller.showByUser(); controller.catView.finishAnimations(); controller.tick()
@@ -1635,7 +1641,7 @@ extension DesktopPetController {
             c.applySuppression(true); c.settleFullScreenCompact(); c.ensureTimer()
             precondition(c.automaticEdge == side && c.cat.frame.size == PetEdgeBehavior.foldedSize)
             precondition(c.cat.collectionBehavior.contains(.fullScreenAuxiliary) && c.catView.fullScreenCompact)
-            precondition(c.proximityTimer != nil && c.timer == nil)
+            precondition(c.proximityTimer != nil && !c.isMotionTimerRunning)
             precondition(c.menuPresentation.detail.contains("自动收纳"))
             let anchor = c.cat.frame
             c.sampleProximity(CGPoint(x:anchor.midX+200,y:anchor.midY),at:0)

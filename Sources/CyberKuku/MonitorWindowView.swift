@@ -18,28 +18,34 @@ struct MonitorWindowView: View {
     }
 
     private var instrumentBar: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 7) {
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 18) {
+                HStack(spacing: 12) {
                     primaryControls
-                    Spacer(minLength: 18)
+                    Spacer(minLength: 12)
                     previewControls
                 }
-                .frame(minWidth: 744)
+                .frame(minWidth: 680)
                 HStack {
                     primaryControls
                     Spacer(minLength: 0)
                 }
             }
-            HStack(spacing: 20) {
-                Circle().fill(model.hasStarted ? Color.green : Color.secondary).frame(width: 7, height: 7)
-                    .accessibilityHidden(true)
-                Text(model.monitorSummary)
-                    .lineLimit(1)
-                    .help(statusDetail)
+            HStack(spacing: 14) {
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(statusDotColor)
+                        .frame(width: 7, height: 7)
+                        .accessibilityHidden(true)
+                    Text(model.monitorSummary)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.primary.opacity(0.86))
+                        .lineLimit(1)
+                        .help(statusDetail)
+                }
                 Spacer(minLength: 8)
-                metric("头部偏移", model.rollDeviation)
-                metric("肩线偏移", model.shoulderDeviation)
+                metric("头部", model.rollDeviation, alertThreshold: model.settings.tuning.headEnterDegrees)
+                metric("肩线", model.shoulderDeviation, alertThreshold: model.settings.tuning.shoulderEnterDegrees)
             }
             .font(.callout)
             .foregroundStyle(.secondary)
@@ -47,7 +53,13 @@ struct MonitorWindowView: View {
         }
         .buttonStyle(MonitorToolbarButtonStyle())
         .padding(.horizontal, 10)
-        .padding(.top, 6)
+        .padding(.top, 4)
+    }
+
+    private var statusDotColor: Color {
+        if model.calibrationProgress != nil { return .orange }
+        if model.hasStarted { return Color(red: 0.19, green: 0.72, blue: 0.42) }
+        return .secondary.opacity(0.55)
     }
 
     private var primaryControls: some View {
@@ -55,7 +67,7 @@ struct MonitorWindowView: View {
             Button(action: model.toggleMonitoring) {
                 Label(model.hasStarted ? "暂停监测" : "开始监测", systemImage: model.hasStarted ? "pause.fill" : "play.fill")
             }
-            .buttonStyle(MonitorToolbarButtonStyle(prominent: true))
+            .buttonStyle(MonitorToolbarButtonStyle(prominent: true, active: model.hasStarted))
             .help("按空格开始或暂停监测")
             Menu {
                 ForEach(ViewingContext.allCases) { context in
@@ -103,15 +115,24 @@ struct MonitorWindowView: View {
         .fixedSize()
     }
 
-    private func metric(_ title: String, _ value: Double?) -> some View {
-        HStack(spacing: 6) {
+    private func metric(_ title: String, _ value: Double?, alertThreshold: Double) -> some View {
+        let deviated = value.map { abs($0) >= alertThreshold } ?? false
+        return HStack(spacing: 5) {
             Text(title)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
             Text(value.map { String(format: "%+.1f°", $0) } ?? "—")
-                .fontWeight(.semibold)
-                .foregroundStyle(.primary)
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(deviated ? CyberKukuTheme.vermilion : .primary)
                 .monospacedDigit()
-                .frame(minWidth: 45, alignment: .trailing)
+                .frame(minWidth: 44, alignment: .trailing)
         }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(
+            (deviated ? CyberKukuTheme.vermilion.opacity(0.11) : Color.primary.opacity(0.045)),
+            in: Capsule()
+        )
         .fixedSize()
         .accessibilityElement(children: .combine)
     }
@@ -126,16 +147,18 @@ struct MonitorWindowView: View {
             } label: {
                 Label("画面", systemImage: "rectangle.on.rectangle")
             }
-            .modifier(MonitorToolbarMenuStyle())
+            .modifier(MonitorToolbarMenuStyle(compact: true))
             .help("画面选项")
             Button(action: desktop.collapseMainToPiP) {
                 Label("画中画", systemImage: "pip.enter")
             }
+            .buttonStyle(MonitorToolbarButtonStyle(compact: true))
             .disabled(!model.status.isActive || model.isDemo)
             .help("画中画")
             Button(action: desktop.showSettings) {
                 Label("设置", systemImage: "gearshape")
             }
+            .buttonStyle(MonitorToolbarButtonStyle(compact: true))
             .help("坐姿设置")
         }
         .fixedSize()
@@ -177,33 +200,64 @@ struct MonitorWindowView: View {
 }
 
 private enum MonitorToolbarGeometry {
-    static let width: CGFloat = 120
-    static let height: CGFloat = 38
-    static let radius: CGFloat = 9
+    static let height: CGFloat = 32
+    static let radius: CGFloat = 8
 }
 
 private struct MonitorToolbarButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
     var prominent = false
+    var active = false
+    var compact = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .frame(width: MonitorToolbarGeometry.width, height: MonitorToolbarGeometry.height)
-            .foregroundStyle(prominent ? Color(nsColor: .windowBackgroundColor) : .primary)
+            .font(.system(size: compact ? 12 : 12.5, weight: prominent ? .semibold : .medium))
+            .padding(.horizontal, prominent ? 14 : (compact ? 10 : 12))
+            .frame(height: MonitorToolbarGeometry.height)
+            .foregroundStyle(prominent && !active ? Color(nsColor: .windowBackgroundColor) : .primary)
             .background(
-                Color.primary.opacity(prominent ? 0.88 : configuration.isPressed ? 0.14 : 0.075),
-                in: RoundedRectangle(cornerRadius: MonitorToolbarGeometry.radius)
+                backgroundFill(pressed: configuration.isPressed),
+                in: RoundedRectangle(cornerRadius: MonitorToolbarGeometry.radius, style: .continuous)
             )
-            .opacity(isEnabled ? 1 : 0.48)
+            .overlay(
+                RoundedRectangle(cornerRadius: MonitorToolbarGeometry.radius, style: .continuous)
+                    .stroke(Color.primary.opacity(prominent && !active ? 0 : 0.08), lineWidth: 0.75)
+            )
+            .opacity(isEnabled ? 1 : 0.45)
+    }
+
+    private func backgroundFill(pressed: Bool) -> Color {
+        if prominent && !active {
+            return Color.primary.opacity(pressed ? 0.76 : 0.90)
+        }
+        if prominent && active {
+            return CyberKukuTheme.vermilion.opacity(pressed ? 0.22 : 0.14)
+        }
+        if compact {
+            return Color.primary.opacity(pressed ? 0.12 : 0.045)
+        }
+        return Color.primary.opacity(pressed ? 0.14 : 0.075)
     }
 }
 
 private struct MonitorToolbarMenuStyle: ViewModifier {
+    var compact = false
+
     func body(content: Content) -> some View {
         content
+            .font(.system(size: compact ? 12 : 12.5, weight: .medium))
             .menuStyle(.borderlessButton)
-            .frame(width: MonitorToolbarGeometry.width, height: MonitorToolbarGeometry.height)
-            .background(Color.primary.opacity(0.075), in: RoundedRectangle(cornerRadius: MonitorToolbarGeometry.radius))
+            .padding(.horizontal, compact ? 10 : 12)
+            .frame(height: MonitorToolbarGeometry.height)
+            .background(
+                Color.primary.opacity(compact ? 0.045 : 0.075),
+                in: RoundedRectangle(cornerRadius: MonitorToolbarGeometry.radius, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: MonitorToolbarGeometry.radius, style: .continuous)
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.75)
+            )
             .fixedSize()
     }
 }

@@ -29,9 +29,56 @@ final class CompanionAppearance {
 @MainActor
 final class CompanionHost: NSObject, ObservableObject {
     enum SettingsPage: Hashable { case companion, updates, extensions, configuration(String) }
+    static let companionQuips: [String] = [
+        "慢慢嚟，唔使急。",
+        "坐直啲啦，我睇住你。",
+        "刚才件事仲记得嘛？",
+        "放心，我唔会抢你焦点。",
+        "拖我去屏幕边，我就乖乖趴好。",
+        "摸头可以，小鱼干另计。"
+    ]
     @Published var settingsPage: SettingsPage? = .companion {
         didSet {
             if settingsPage == .extensions { extensions.requestCatalog(onlyIfIdle: true) }
+        }
+    }
+    @Published private(set) var companionQuipIndex: Int = 0
+    private(set) var lastCompanionPetTime: TimeInterval = -10
+
+    var currentCompanionQuip: String {
+        guard !Self.companionQuips.isEmpty else { return "" }
+        return Self.companionQuips[abs(companionQuipIndex) % Self.companionQuips.count]
+    }
+
+    func petCompanionInSettings() {
+        companionQuipIndex += 1
+        lastCompanionPetTime = Date().timeIntervalSinceReferenceDate
+    }
+
+    var appVersionSummary: String {
+        let rawShort = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawBuild = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let version: String?
+        if rawShort.isEmpty {
+            version = nil
+        } else if rawShort.hasPrefix("V") {
+            version = rawShort
+        } else if rawShort.hasPrefix("v") {
+            version = "V" + rawShort.dropFirst()
+        } else {
+            version = "V" + rawShort
+        }
+        switch (version, rawBuild.isEmpty ? nil : rawBuild) {
+        case let (v?, b?):
+            return "\(v) · Build \(b)"
+        case let (v?, nil):
+            return v
+        case let (nil, b?):
+            return "Build \(b)"
+        case (nil, nil):
+            return "开发预览"
         }
     }
     private let settings = SettingsWindowController()

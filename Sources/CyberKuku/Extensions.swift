@@ -47,7 +47,24 @@ struct ExtensionRegistration: Identifiable {
     let title: String
     let detail: String
     let symbol: String
+    let builtIn: Bool
     let activate: (ExtensionContext) -> ActiveExtension
+
+    init(
+        id: String,
+        title: String,
+        detail: String,
+        symbol: String,
+        builtIn: Bool = false,
+        activate: @escaping (ExtensionContext) -> ActiveExtension
+    ) {
+        self.id = id
+        self.title = title
+        self.detail = detail
+        self.symbol = symbol
+        self.builtIn = builtIn
+        self.activate = activate
+    }
 }
 
 struct ExtensionCatalog: Decodable, Sendable {
@@ -110,6 +127,9 @@ final class ExtensionManager: ObservableObject {
 
     var installedEntries: [ExtensionRegistration] { registrations.filter { installed[$0.id] != nil } }
     var enabledEntries: [ExtensionRegistration] { installedEntries.filter { active[$0.id] != nil } }
+    var builtInEntries: [ExtensionRegistration] { registrations.filter(\.builtIn) }
+    var availableBuiltInEntries: [ExtensionRegistration] { builtInEntries.filter { installed[$0.id] == nil } }
+    var remoteCatalogEntries: [ExtensionRegistration] { catalog.filter { !$0.builtIn } }
 
     func restore() {
         for entry in installedEntries where installed[entry.id] == true {
@@ -143,9 +163,19 @@ final class ExtensionManager: ObservableObject {
     }
 
     func install(_ id: String) {
-        guard installed[id] == nil, catalog.contains(where: { $0.id == id }) else { return }
+        guard installed[id] == nil,
+              (registrations.contains(where: { $0.id == id && $0.builtIn }) ||
+               catalog.contains(where: { $0.id == id })) else { return }
         installed[id] = false
         persist()
+    }
+
+    func installAndEnable(_ id: String) {
+        if installed[id] == nil {
+            install(id)
+        }
+        guard installed[id] != nil else { return }
+        setEnabled(true, for: id)
     }
 
     func setEnabled(_ enabled: Bool, for id: String) {

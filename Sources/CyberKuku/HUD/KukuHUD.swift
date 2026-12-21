@@ -16,7 +16,8 @@ final class KukuHUD: NSObject, ObservableObject, NSMenuDelegate {
             id: "kuku-hud",
             title: "Kuku-HUD",
             detail: "情绪渐进的手绘漫画大星轨，事件驱动感知与可选语义大脑在线助记未来·当下·过去。",
-            symbol: "sparkles"
+            symbol: "sparkles",
+            builtIn: true
         ) { context in
             let hud = KukuHUD(
                 companion: context.companion,
@@ -810,7 +811,7 @@ final class KukuHUD: NSObject, ObservableObject, NSMenuDelegate {
         hasher.combine(left)
         hasher.combine(demo)
         hasher.combine(animateStars)
-        canvas.show(content: orbitView, frame: canvasFrame, animated: animated, signature: hasher.finalize())
+        canvas.show(content: orbitView, frame: canvasFrame, animated: animated, signature: hasher.finalize(), fromLeft: left)
 
         positionCompanionAtTitleEnd(canvasFrame: canvasFrame)
         startPointerTimerIfNeeded()

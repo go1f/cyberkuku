@@ -49,6 +49,15 @@ struct SettingsForm<Content: View>: View {
 
 struct CyberKukuSettingsView: View {
     @ObservedObject var host: CompanionHost
+    @ObservedObject private var extensions: ExtensionManager
+    @ObservedObject private var updater: AppUpdater
+    @Environment(\.colorScheme) private var colorScheme
+
+    init(host: CompanionHost) {
+        self.host = host
+        self.extensions = host.extensions
+        self.updater = host.updater
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -71,8 +80,8 @@ struct CyberKukuSettingsView: View {
             VStack(alignment: .leading, spacing: 4) {
                 sidebarRow("伙伴", symbol: "pawprint", page: .companion)
                 sidebarRow("拓展", symbol: "puzzlepiece.extension", page: .extensions)
-                let configurable = host.extensions.enabledEntries.filter {
-                    host.extensions.active[$0.id]?.configuration != nil || host.extensions.active[$0.id]?.artwork != nil
+                let configurable = extensions.enabledEntries.filter {
+                    extensions.active[$0.id]?.configuration != nil || extensions.active[$0.id]?.artwork != nil
                 }
                 if !configurable.isEmpty {
                     Text("插件配置")
@@ -83,7 +92,8 @@ struct CyberKukuSettingsView: View {
                         .padding(.bottom, 3)
                         .accessibilityAddTraits(.isHeader)
                     ForEach(configurable) { entry in
-                        sidebarRow(entry.title, symbol: "puzzlepiece.extension", page: .configuration(entry.id))
+                        let symbol = entry.symbol.isEmpty ? "puzzlepiece.extension" : entry.symbol
+                        sidebarRow(entry.title, symbol: symbol, page: .configuration(entry.id))
                     }
                 }
             }
@@ -106,6 +116,7 @@ struct CyberKukuSettingsView: View {
                 Text(title)
                     .fontWeight(selected ? .semibold : .regular)
                     .foregroundStyle(.primary)
+                    .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 10)
@@ -138,7 +149,7 @@ struct CyberKukuSettingsView: View {
         case .companion: "伙伴"
         case .updates: "软件更新"
         case .extensions: "拓展"
-        case .configuration(let id): host.extensions.enabledEntries.first { $0.id == id }?.title ?? "插件配置"
+        case .configuration(let id): extensions.enabledEntries.first { $0.id == id }?.title ?? "插件配置"
         }
     }
 
@@ -147,11 +158,11 @@ struct CyberKukuSettingsView: View {
         case .companion:
             companionSettings
         case .updates:
-            AppUpdateSettingsView(updater: host.updater)
+            AppUpdateSettingsView(updater: updater)
         case .extensions:
-            ExtensionsSettings(manager: host.extensions)
+            ExtensionsSettings(manager: extensions)
         case .configuration(let id):
-            if let instance = host.extensions.active[id] {
+            if let instance = extensions.active[id] {
                 if let configuration = instance.configuration {
                     configuration().id(id)
                 } else if let artwork = instance.artwork {
@@ -163,6 +174,32 @@ struct CyberKukuSettingsView: View {
 
     private var companionSettings: some View {
         SettingsForm {
+            Section {
+                companionHeroStage
+            }
+
+            Section {
+                HStack(alignment: .top, spacing: 10) {
+                    GestureGuideCard(
+                        symbol: "sidebar.right",
+                        title: "拖到屏边",
+                        detail: "自动收纳，靠近探头"
+                    )
+                    GestureGuideCard(
+                        symbol: "sparkles",
+                        title: "右键伙伴",
+                        detail: "展开星轨，一秒纠偏"
+                    )
+                    GestureGuideCard(
+                        symbol: "video",
+                        title: "双击伙伴",
+                        detail: "快速查看坐姿画面"
+                    )
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 2)
+            }
+
             Section("桌面形象") {
                 Picker("切换形象", selection: Binding(get: { host.appearance.selectedID }, set: { id in
                     if let artwork = host.availableArtwork.first(where: { $0.id == id }) { host.adopt(artwork) }
@@ -170,17 +207,175 @@ struct CyberKukuSettingsView: View {
                     ForEach(host.availableArtwork) { Text($0.title).tag($0.id) }
                 }
             }
+
             Section("应用") {
-                Button(action: host.showUpdateSettings) {
-                    HStack {
-                        Text("软件更新")
+                Button {
+                    host.settingsPage = .extensions
+                } label: {
+                    HStack(spacing: 8) {
+                        Text("拓展与插件")
                         Spacer()
-                        Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+                        let enabledCount = extensions.enabledEntries.count
+                        Text(enabledCount > 0 ? "已启用 \(enabledCount) 项" : "未启用")
+                            .font(.caption.weight(.medium))
+                            .monospacedDigit()
+                            .foregroundStyle(enabledCount > 0 ? CyberKukuTheme.vermilion : .secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2.5)
+                            .background(
+                                (enabledCount > 0 ? CyberKukuTheme.vermilion.opacity(0.11) : Color.primary.opacity(0.06)),
+                                in: Capsule()
+                            )
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
                     }
                     .frame(maxWidth: .infinity)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+
+                Button(action: host.showUpdateSettings) {
+                    HStack(spacing: 8) {
+                        Text("软件更新")
+                        Spacer()
+                        if let available = updater.available {
+                            Text("有新版 \(available.version)")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(CyberKukuTheme.vermilion)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2.5)
+                                .background(CyberKukuTheme.vermilion.opacity(0.11), in: Capsule())
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var companionHeroStage: some View {
+        HStack(alignment: .center, spacing: 18) {
+            CompanionStagePortrait(
+                lastPetTime: host.lastCompanionPetTime,
+                onPet: { host.petCompanionInSettings() }
+            )
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("CyberKuku")
+                        .font(.system(size: 19, weight: .bold))
+                        .foregroundStyle(.primary)
+                    Text(host.appVersionSummary)
+                        .font(.caption2.weight(.medium))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
+                        .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.75))
+                    Spacer(minLength: 0)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Button {
+                        host.petCompanionInSettings()
+                    } label: {
+                        Text(host.currentCompanionQuip)
+                            .font(CyberKukuTheme.catVoice(size: 14))
+                            .foregroundStyle(CyberKukuTheme.comicInk)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.leading, 19)
+                            .padding(.trailing, 13)
+                            .padding(.vertical, 8)
+                            .background {
+                                ZStack {
+                                    MangaSpeechBubbleShape()
+                                        .fill(CyberKukuTheme.comicInk.opacity(colorScheme == .dark ? 0.38 : 0.14))
+                                        .offset(x: 1.5, y: 2)
+                                    MangaSpeechBubbleShape()
+                                        .fill(CyberKukuTheme.mangaPaper)
+                                    MangaSpeechBubbleShape()
+                                        .stroke(
+                                            CyberKukuTheme.comicInk,
+                                            style: StrokeStyle(lineWidth: 1.3, lineCap: .round, lineJoin: .round)
+                                        )
+                                }
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("小灰猫说：\(host.currentCompanionQuip)")
+                    .accessibilityHint("轻点换一句")
+
+                    Text("轻点小灰猫逗它说话")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .padding(.leading, 10)
+                }
+
+                activeCapabilitiesBar
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private var activeCapabilitiesBar: some View {
+        if extensions.enabledEntries.isEmpty {
+            Button {
+                host.settingsPage = .extensions
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(CyberKukuTheme.vermilion)
+                    Text("去开启内置插件 →")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.primary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(CyberKukuTheme.vermilion.opacity(0.10), in: Capsule())
+                .overlay(Capsule().stroke(CyberKukuTheme.vermilion.opacity(0.28), lineWidth: 0.8))
+            }
+            .buttonStyle(.plain)
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    ForEach(extensions.enabledEntries) { entry in
+                        let hasConfig = extensions.active[entry.id]?.configuration != nil
+                            || extensions.active[entry.id]?.artwork != nil
+                        let symbol = entry.symbol.isEmpty ? "puzzlepiece.extension" : entry.symbol
+                        Button {
+                            host.settingsPage = hasConfig ? .configuration(entry.id) : .extensions
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: symbol)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(CyberKukuTheme.vermilion)
+                                Text(entry.title)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .background(Color.primary.opacity(0.055), in: Capsule())
+                            .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.75))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 1)
             }
         }
     }
@@ -200,6 +395,233 @@ struct CyberKukuSettingsView: View {
     }
 }
 
+@MainActor
+private enum CompanionStageArtwork {
+    static let image: NSImage? = {
+        if let url = Bundle.main.url(forResource: "Companion", withExtension: "png"),
+           let prepared = preparedImage(from: url) {
+            return prepared
+        }
+        if let cg = CatCompanionView.catArtwork {
+            return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        }
+        let devURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("App/Assets/Companion.png")
+        return preparedImage(from: devURL)
+    }()
+
+    private static func preparedImage(from url: URL) -> NSImage? {
+        guard let raw = NSImage(contentsOf: url) else { return nil }
+        guard let cg = raw.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              cg.width >= 760, cg.height >= 950,
+              let cropped = cg.cropping(to: CGRect(x: 220, y: 40, width: 540, height: 910))?
+                  .copy(maskingColorComponents: [245, 255, 245, 255, 245, 255]),
+              let ctx = CGContext(
+                  data: nil,
+                  width: cropped.width,
+                  height: cropped.height,
+                  bitsPerComponent: 8,
+                  bytesPerRow: cropped.width * 4,
+                  space: CGColorSpaceCreateDeviceRGB(),
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return raw
+        }
+        ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: cropped.width, height: cropped.height))
+        guard let resolved = ctx.makeImage() else { return raw }
+        return NSImage(cgImage: resolved, size: NSSize(width: resolved.width, height: resolved.height))
+    }
+}
+
+@MainActor
+private struct CompanionStagePortrait: View {
+    let lastPetTime: TimeInterval
+    let onPet: @MainActor () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var cardBackdrop: some View {
+        let strokeOpacity = colorScheme == .dark ? 0.70 : 0.14
+        let shadowOpacity = colorScheme == .dark ? 0.28 : 0.05
+        return RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .fill(CyberKukuTheme.mangaPaper)
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(CyberKukuTheme.comicInk.opacity(strokeOpacity), lineWidth: 1)
+            )
+            .shadow(color: Color.black.opacity(shadowOpacity), radius: 4, y: 2)
+    }
+
+    @ViewBuilder
+    private func catFigure(artwork: NSImage?) -> some View {
+        if reduceMotion {
+            CompanionCatSprite(artwork: artwork, scale: 1.0, yOffset: 0)
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                let t = context.date.timeIntervalSinceReferenceDate
+                let mod = (t.truncatingRemainder(dividingBy: 5.0) + 5.0).truncatingRemainder(dividingBy: 5.0)
+                let breath = 0.5 - 0.5 * cos((mod / 5.0) * 2.0 * .pi)
+                let petElapsed = t - lastPetTime
+                let hop = (petElapsed >= 0 && petElapsed < 0.36) ? sin((petElapsed / 0.36) * .pi) : 0
+                CompanionCatSprite(
+                    artwork: artwork,
+                    scale: CGFloat(1.0 + 0.02 * breath + 0.03 * hop),
+                    yOffset: CGFloat(-0.8 * breath - 3.5 * hop)
+                )
+            }
+        }
+    }
+
+    var body: some View {
+        let artwork = CompanionStageArtwork.image
+        return Button(action: onPet) {
+            ZStack(alignment: .bottom) {
+                cardBackdrop
+
+                VermilionBrushStroke(color: CyberKukuTheme.vermilion, height: 5.5, paperBacked: false)
+                    .frame(width: 68)
+                    .padding(.bottom, 10)
+                    .accessibilityHidden(true)
+
+                catFigure(artwork: artwork)
+                    .padding(.bottom, 12)
+            }
+            .frame(width: 102, height: 118)
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help("轻点小灰猫逗它说话")
+        .accessibilityLabel("小灰猫")
+        .accessibilityHint("轻点逗小灰猫说话")
+    }
+}
+
+private struct CompanionCatSprite: View {
+    let artwork: NSImage?
+    let scale: CGFloat
+    let yOffset: CGFloat
+
+    var body: some View {
+        if let artwork {
+            Image(nsImage: artwork)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(height: 88)
+                .scaleEffect(x: scale, y: scale, anchor: .bottom)
+                .offset(y: yOffset)
+        } else {
+            Image(systemName: "cat.fill")
+                .font(.system(size: 40))
+                .foregroundStyle(CyberKukuTheme.catSlate)
+                .scaleEffect(x: scale, y: scale, anchor: .bottom)
+                .offset(y: yOffset)
+                .padding(.bottom, 16)
+        }
+    }
+}
+
+private struct MangaSpeechBubbleShape: Shape {
+    var cornerRadius: CGFloat = 10
+    var tailWidth: CGFloat = 7
+    var tailHeight: CGFloat = 10
+    var tailYFraction: CGFloat = 0.46
+
+    func path(in rect: CGRect) -> Path {
+        let r = min(cornerRadius, max(0, (rect.width - tailWidth) / 2), max(0, rect.height / 2))
+        let left = rect.minX + tailWidth
+        let right = rect.maxX
+        let top = rect.minY
+        let bottom = rect.maxY
+
+        var p = Path()
+        p.move(to: CGPoint(x: left + r, y: top))
+        p.addLine(to: CGPoint(x: right - r, y: top))
+        p.addArc(
+            center: CGPoint(x: right - r, y: top + r),
+            radius: r,
+            startAngle: .degrees(-90),
+            endAngle: .degrees(0),
+            clockwise: false
+        )
+        p.addLine(to: CGPoint(x: right, y: bottom - r))
+        p.addArc(
+            center: CGPoint(x: right - r, y: bottom - r),
+            radius: r,
+            startAngle: .degrees(0),
+            endAngle: .degrees(90),
+            clockwise: false
+        )
+        p.addLine(to: CGPoint(x: left + r, y: bottom))
+        p.addArc(
+            center: CGPoint(x: left + r, y: bottom - r),
+            radius: r,
+            startAngle: .degrees(90),
+            endAngle: .degrees(180),
+            clockwise: false
+        )
+
+        let safeMin = top + r
+        let safeMax = bottom - r
+        if safeMax - safeMin >= 4 {
+            let half = min(tailHeight / 2, (safeMax - safeMin) / 2)
+            let midY = min(max(top + rect.height * tailYFraction, safeMin + half), safeMax - half)
+            p.addLine(to: CGPoint(x: left, y: midY + half))
+            p.addLine(to: CGPoint(x: rect.minX, y: midY))
+            p.addLine(to: CGPoint(x: left, y: midY - half))
+        }
+
+        p.addLine(to: CGPoint(x: left, y: top + r))
+        p.addArc(
+            center: CGPoint(x: left + r, y: top + r),
+            radius: r,
+            startAngle: .degrees(180),
+            endAngle: .degrees(270),
+            clockwise: false
+        )
+        p.closeSubpath()
+        return p
+    }
+}
+
+private struct GestureGuideCard: View {
+    let symbol: String
+    let title: String
+    let detail: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(CyberKukuTheme.vermilion)
+                    .frame(width: 22, height: 22)
+                    .background(
+                        CyberKukuTheme.vermilion.opacity(0.11),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            Text(detail)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 10)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+}
+
 private struct ExtensionsSettings: View {
     @ObservedObject var manager: ExtensionManager
 
@@ -207,13 +629,32 @@ private struct ExtensionsSettings: View {
         SettingsForm {
             Section("已安装") {
                 if manager.installedEntries.isEmpty {
-                    Text("还没有安装插件").foregroundStyle(.secondary)
+                    Text(
+                        manager.availableBuiltInEntries.isEmpty
+                            ? "还没有安装插件"
+                            : "还没有启用插件，可在下方离线一键启用内置插件。"
+                    )
+                    .foregroundStyle(.secondary)
                 }
                 ForEach(manager.installedEntries) { entry in
                     Toggle(isOn: Binding(get: { manager.installed[entry.id] == true }, set: {
                         manager.setEnabled($0, for: entry.id)
-                    })) { extensionLabel(entry) }
+                    })) { extensionLabel(entry, showBuiltInBadge: entry.builtIn) }
                     .toggleStyle(.switch)
+                }
+            }
+
+            if !manager.availableBuiltInEntries.isEmpty {
+                Section("内置插件（离线可用）") {
+                    ForEach(manager.availableBuiltInEntries) { entry in
+                        LabeledContent {
+                            Button("启用") { manager.installAndEnable(entry.id) }
+                                .buttonStyle(.borderedProminent)
+                                .accessibilityLabel("启用" + entry.title)
+                        } label: {
+                            extensionLabel(entry)
+                        }
+                    }
                 }
             }
 
@@ -222,12 +663,18 @@ private struct ExtensionsSettings: View {
                     ProgressView("正在读取商店…").controlSize(.small)
                 }
                 if manager.catalogStatus == .failed {
-                    Text("暂时无法读取插件商店。").foregroundStyle(.secondary)
+                    Text("离线模式：内置插件可直接启用；远程插件商店暂不可用。")
+                        .foregroundStyle(.secondary)
                 }
-                if manager.catalogStatus == .loaded && manager.catalog.isEmpty {
-                    Text("暂无适用于当前版本的插件。").foregroundStyle(.secondary)
+                if manager.catalogStatus == .loaded && manager.remoteCatalogEntries.isEmpty {
+                    Text(
+                        manager.builtInEntries.isEmpty
+                            ? "暂无适用于当前版本的插件。"
+                            : "当前版本暂无额外远端插件，内置插件均可离线使用。"
+                    )
+                    .foregroundStyle(.secondary)
                 }
-                ForEach(manager.catalog) { entry in
+                ForEach(manager.remoteCatalogEntries) { entry in
                     LabeledContent {
                         if manager.installed[entry.id] != nil {
                             Text("已导入").foregroundStyle(.secondary)
@@ -243,12 +690,30 @@ private struct ExtensionsSettings: View {
         }
     }
 
-    private func extensionLabel(_ entry: ExtensionRegistration) -> some View {
-        Label {
+    private func extensionLabel(_ entry: ExtensionRegistration, showBuiltInBadge: Bool = false) -> some View {
+        let symbol = entry.symbol.isEmpty ? "puzzlepiece.extension" : entry.symbol
+        return Label {
             VStack(alignment: .leading, spacing: 3) {
-                Text(entry.title)
-                Text(entry.detail).font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Text(entry.title)
+                    if showBuiltInBadge {
+                        Text("内置")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                    }
+                }
+                if !entry.detail.isEmpty {
+                    Text(entry.detail).font(.caption).foregroundStyle(.secondary)
+                }
             }
-        } icon: { Image(systemName: "puzzlepiece.extension") }
+        } icon: {
+            Image(systemName: symbol)
+                .symbolRenderingMode(.monochrome)
+                .foregroundStyle(.primary)
+                .frame(width: 20, height: 20)
+        }
     }
 }
