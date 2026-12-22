@@ -2,16 +2,16 @@
 import PackageDescription
 
 let package = Package(
-    name: "CyberKuku",
+    name: "Mokuku",
     platforms: [.macOS(.v14)],
     products: [
-        .executable(name: "CyberKuku", targets: ["CyberKuku"]),
+        .executable(name: "Mokuku", targets: ["Mokuku"]),
         .executable(name: "PostureCoreChecks", targets: ["PostureCoreChecks"])
     ],
     targets: [
         .target(name: "PostureCore"),
-        .executableTarget(name: "CyberKukuUpdateInstaller", dependencies: ["PostureCore"]),
-        .executableTarget(name: "CyberKuku", dependencies: ["PostureCore"]),
+        .executableTarget(name: "MokukuUpdateInstaller", dependencies: ["PostureCore"]),
+        .executableTarget(name: "Mokuku", dependencies: ["PostureCore"]),
         // Dependency-free native checks also run with Command Line Tools alone.
         .executableTarget(name: "PostureCoreChecks", dependencies: ["PostureCore"], path: "Tests/PostureCoreTests")
     ]

@@ -1,19 +1,19 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-    <key>CFBundleIdentifier</key><string>com.kojyufu.cyberkuku</string>
-    <key>CFBundleName</key><string>CyberKuku</string>
-    <key>CFBundleDisplayName</key><string>CyberKuku</string>
-    <key>CFBundleExecutable</key><string>CyberKuku</string>
+    <key>CFBundleIdentifier</key><string>com.kojyufu.mokuku</string>
+    <key>CFBundleName</key><string>Mokuku</string>
+    <key>CFBundleDisplayName</key><string>Mokuku</string>
+    <key>CFBundleExecutable</key><string>Mokuku</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleIconFile</key><string>CyberKuku.icns</string>
-    <key>CFBundleShortVersionString</key><string>2.0.0</string>
-    <key>CFBundleVersion</key><string>69</string>
+    <key>CFBundleIconFile</key><string>Mokuku.icns</string>
+    <key>CFBundleShortVersionString</key><string>2.1.0</string>
+    <key>CFBundleVersion</key><string>70</string>
     <key>LSUIElement</key><false/>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSCameraUsageDescription</key><string>仅使用 MacBook 内置摄像头，在本机分析头部、肩部、手与口唇的可见动作。图像不会上传，也不会保存照片或录像。</string>
-    <key>CyberKukuUpdatePublicKey</key><string>nisqWFfy5oceOQkYlvpbYCQUq+QZ8pn568HPwn3insA=</string>
-    <key>CyberKukuUpdateFeedURL</key><string>https://github.com/go1f/cyberkuku/releases/latest/download/update.json</string>
+    <key>MokukuUpdatePublicKey</key><string>nisqWFfy5oceOQkYlvpbYCQUq+QZ8pn568HPwn3insA=</string>
+    <key>MokukuUpdateFeedURL</key><string>https://github.com/go1f/mokuku/releases/latest/download/update.json</string>
 </dict></plist>

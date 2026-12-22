@@ -5,7 +5,7 @@ from pathlib import Path
 root=Path(__file__).resolve().parent.parent
 info=plistlib.loads((root/'App/Info.plist').read_bytes())
 version=info['CFBundleShortVersionString']
-archive=root/f'release/CyberKuku-{version}-macOS-arm64.zip'
+archive=root/f'release/Mokuku-{version}-macOS-arm64.zip'
 work=root/'.local/native-update'
 work.mkdir(parents=True,exist_ok=True)
 digest=hashlib.sha256()
@@ -22,7 +22,7 @@ manifest=dict(schema=1,version=version,build=int(info['CFBundleVersion']),minimu
 tool=root/'.local/sparkle/bin/sign_update'
 if not tool.exists():
     raise SystemExit('Install the maintainer signing tool first; see docs/updating.md.')
-manifest["url"] = f"https://github.com/go1f/cyberkuku/releases/download/v{version}/{archive.name}"
+manifest["url"] = f"https://github.com/go1f/mokuku/releases/download/v{version}/{archive.name}"
 payload = work / "update-payload.json"
 payload.write_bytes(json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode())
 signature = subprocess.check_output([str(tool), "-p", "--disable-signing-warning", str(payload)], text=True).strip()
