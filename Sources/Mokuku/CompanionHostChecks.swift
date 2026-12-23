@@ -34,6 +34,12 @@ enum CompanionHostChecks {
         try require(valid)
         let eventSourceValid = ContextEventSource.check()
         try require(eventSourceValid, "ContextEventSource.check failed")
+        let feishuValid = InterruptionAndFeishuAnalyzer.check()
+        try require(feishuValid, "InterruptionAndFeishuAnalyzer.check failed")
+        let presenceValid = CompanionPresenceHub.check()
+        try require(presenceValid, "CompanionPresenceHub.check failed")
+        let memoryValid = await ThreadMemoryStore.check()
+        try require(memoryValid, "ThreadMemoryStore.check failed")
         let engineValid = await ContextEngine.check()
         try require(engineValid, "ContextEngine.check failed")
         let semanticValid = await SemanticWorker.check()
@@ -185,14 +191,14 @@ enum CompanionHostChecks {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             offlineHost.showSettings()
             if let win = offlineHost.settingsWindow {
-                win.setContentSize(NSSize(width: 780, height: 640))
-                for (page, name) in [
-                    (CompanionHost.SettingsPage.companion, "mokuku-companion"),
-                    (.extensions, "mokuku-extensions"),
-                    (.configuration("thread"), "mokuku-thread")
+                for (page, name, size) in [
+                    (CompanionHost.SettingsPage.companion, "mokuku-companion", NSSize(width: 780, height: 640)),
+                    (.extensions, "mokuku-extensions", NSSize(width: 780, height: 640)),
+                    (.configuration("thread"), "mokuku-thread", NSSize(width: 780, height: 1220))
                 ] {
+                    win.setContentSize(size)
                     offlineHost.settingsPage = page
-                    try await Task.sleep(for: .milliseconds(120))
+                    try await Task.sleep(for: .milliseconds(150))
                     if let view = win.contentView {
                         view.layoutSubtreeIfNeeded()
                         if let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
@@ -293,11 +299,23 @@ enum CompanionHostChecks {
         let suite = "Mokuku.Thread.Check." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
+        let tempCheckDir = FileManager.default.temporaryDirectory.appendingPathComponent("mokuku-v22-check-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempCheckDir) }
+        let presence = CompanionPresenceHub(defaults: defaults)
         let pet = DesktopPetController(defaults: defaults, presentsOnScreen: false, coveredDisplays: { [] })
         pet.setEnabled(true)
         defer { pet.shutdown() }
-        let thread = MokukuThread(companion: pet, defaults: defaults, coveredDisplays: { [] }, useKeychain: false)
+        let thread = MokukuThread(
+            companion: pet,
+            presence: presence,
+            defaults: defaults,
+            coveredDisplays: { [] },
+            useKeychain: false,
+            memoryStorageURL: tempCheckDir.appendingPathComponent("memory.json"),
+            telemetryStorageURL: tempCheckDir.appendingPathComponent("telemetry.json")
+        )
         try require(thread.trafficMode == .off, "Default traffic mode must be .off for zero unsolicited requests")
+        try require(thread.telemetryLevel == .off, "Experience telemetry must strictly default to .off")
         thread.applyLocalMagpiePreset()
         try require(thread.modelBaseURL == "http://127.0.0.1:3425/v1" && thread.modelName == "group/bg-worker" && thread.trafficMode == .smart)
         thread.openPayloadPreview()
@@ -305,35 +323,69 @@ enum CompanionHostChecks {
         thread.showPayloadPreview = false
         thread.trafficMode = .off
         thread.start()
+        try require(presence.brainConnected, "Starting MokukuThread must connect brain to CompanionPresenceHub")
         try require(pet.contextMenuProvider != nil)
         try require(!thread.statusSubmenu.items.isEmpty)
         try require(thread.phase == .folded && !thread.isOrbitVisible)
+
+        // V2.2 眼睛 × 脑子共鸣端到端验证：离座 135 秒后回座，星轨自动柔和展开并带朱红手写旁白「返嚟啦？」
+        presence.setEyesConnected(true)
+        thread.setSnapshotForCheck(ContextSnapshot(
+            revision: 3,
+            current: ContextTask(id: 11, title: "Mokuku V2.2 架构联调", sourceApp: "Xcode", shortTitle: "墨咕联调"),
+            primaryReturn: ContextTask(id: 10, title: "青屿合同评审群", sourceApp: "飞书", canReturn: true, shortTitle: "青屿合同"),
+            recent: [],
+            candidate: nil,
+            justInterrupted: false,
+            isDemo: false,
+            structuralRevision: 3
+        ))
+        presence.reportCameraPresence(faceDetected: false, postureStrained: false, at: 0)
+        presence.reportCameraPresence(faceDetected: false, postureStrained: false, at: 16)
+        try require(!presence.isSeated, "Should transition to away after 15s debounce")
+        presence.reportCameraPresence(faceDetected: true, postureStrained: false, at: 150)
+        presence.reportCameraPresence(faceDetected: true, postureStrained: false, at: 152)
+        try require(presence.isSeated, "Should settle back to seated")
+        try require(thread.phase == .open && thread.isOrbitVisible, "Return to desk after >=2m away should bloom orbit")
+        try require(thread.activeResonanceAside == "返嚟啦？", "Expected vermilion Cantonese aside on away return, got \(String(describing: thread.activeResonanceAside))")
+        thread.foldOrbit()
+        try require(thread.phase == .folded)
+
         thread.toggleDemo()
         try require(thread.demo && thread.phase == .open && thread.isOrbitVisible)
         try require(thread.panel.ignoresMouseEvents && !thread.panel.canBecomeKey && !thread.panel.isKeyWindow)
         thread.foldOrbit()
         try require(thread.phase == .folded)
         thread.toggleDemo()
-        // 核验语义模型端到端（可选回环 Mock 环境变量）与用户纠偏状态一致性
+        // 核验语义模型端到端（可选回环 Mock 环境变量）：归并 + 长期记忆提炼 + 分应用省流规则沉淀 + Opt-In 脱敏导出
         if let mockURL = ProcessInfo.processInfo.environment["MOKUKU_SEMANTIC_MOCK_URL"] {
-            let mockCfg = SemanticServiceConfig(baseURL: mockURL, model: "mock-v21", trafficMode: .unlimited)
+            let mockCfg = SemanticServiceConfig(baseURL: mockURL, model: "mock-v22", trafficMode: .unlimited)
             let conn = await thread.semantic.testConnection(config: mockCfg, apiKey: "")
             try require(conn.ok, "Mock semantic connection failed: \(conn.summary)")
             try require(conn.summary.contains("青屿付款"), "Unexpected mock connection summary: \(conn.summary)")
 
-            // 端到端链路：ContextEngine 产生两项跨应用任务 → SemanticWorker 异步回环请求 → 归并并产出短标题「青屿付款」
+            // 端到端链路：ContextEngine 产生两项跨应用任务 → SemanticWorker 异步回环请求 → 归并并产出短标题「青屿付款」+ 记忆 + 规则
             let liveEngine = ContextEngine(selfPID: -1, selfBundleID: "test.self")
             _ = await liveEngine.observeSignal(ContextSignal(timestamp: 0, pid: 101, appName: "DSH", windowTitle: "确认青屿付款条款", trigger: .activation))
             _ = await liveEngine.observeSignal(ContextSignal(timestamp: 3, pid: 101, appName: "DSH", windowTitle: "确认青屿付款条款", trigger: .heartbeat))
-            _ = await liveEngine.observeSignal(ContextSignal(timestamp: 5, pid: 102, appName: "Google Chrome", windowTitle: "青屿合同原文.pdf", trigger: .activation))
-            let beforeMerge = await liveEngine.observeSignal(ContextSignal(timestamp: 8, pid: 102, appName: "Google Chrome", windowTitle: "青屿合同原文.pdf", trigger: .heartbeat))
+            let chromeSig = ContextSignal(
+                timestamp: 5, pid: 102, bundleID: "com.google.Chrome", appName: "Google Chrome",
+                windowTitle: "青屿合同原文.pdf - Google Chrome", webHostHint: "docs.example.com/contract",
+                clues: ["青屿合同原文", "付款条款"], trigger: .activation
+            )
+            _ = await liveEngine.observeSignal(chromeSig)
+            let beforeMerge = await liveEngine.observeSignal(ContextSignal(
+                timestamp: 8, pid: 102, bundleID: "com.google.Chrome", appName: "Google Chrome",
+                windowTitle: "青屿合同原文.pdf - Google Chrome", webHostHint: "docs.example.com/contract",
+                clues: ["青屿合同原文", "付款条款"], trigger: .heartbeat
+            ))
             try require(beforeMerge.current != nil && beforeMerge.primaryReturn != nil, "Expected two tasks before semantic merge")
 
             let worker = SemanticWorker()
             await worker.updateConfig(mockCfg, apiKey: "")
             let merged: (SemanticJudgment?, SemanticUsageStats) = await withCheckedContinuation { cont in
                 Task {
-                    await worker.submit(snapshot: beforeMerge, signal: nil) { judgment, stats in
+                    await worker.submit(snapshot: beforeMerge, signal: chromeSig) { judgment, stats in
                         cont.resume(returning: (judgment, stats))
                     }
                 }
@@ -342,7 +394,55 @@ enum CompanionHostChecks {
             try require(merged.1.requestCount == 1 && merged.1.promptTokens == 195 && merged.1.completionTokens == 28, "Unexpected usage stats: \(merged.1)")
             let afterMerge = await liveEngine.applySemanticJudgment(merged.0!)
             try require(afterMerge.current?.displayTitle == "青屿付款" && afterMerge.primaryReturn == nil, "Cross-app merge should unify tasks under 青屿付款")
+
+            // 验证主线记忆与分应用规则落盘 + 本地零 token 命中 + Opt-In 脱敏包
+            if let summary = merged.0?.mainlineSummary {
+                await thread.memoryStore.upsertMainline(
+                    shortTitle: merged.0?.shortTitle ?? "青屿付款",
+                    summary: summary,
+                    app: "Google Chrome",
+                    keywords: merged.0?.mainlineKeywords ?? [],
+                    focusSecondsDelta: 180,
+                    confidence: 0.9
+                )
+            }
+            if let rule = merged.0?.suggestedAppRule {
+                await thread.memoryStore.upsertAppRule(rule)
+                // 默认关闭时，体验计划零收集
+                await thread.telemetryStore.recordRuleSuggestion(rule)
+                let offJSON = await thread.telemetryStore.previewJSON(appVersion: "2.2.0")
+                try require(!offJSON.contains("Google Chrome"), "Telemetry .off must not record any rules")
+                // 主动开启 .rulesOnly 后记录脱敏规则
+                await thread.telemetryStore.setLevel(.rulesOnly)
+                await thread.telemetryStore.recordRuleSuggestion(rule)
+                let onJSON = await thread.telemetryStore.previewJSON(appVersion: "2.2.0")
+                try require(onJSON.contains("Google Chrome") && onJSON.contains("\"level\" : \"rulesOnly\""), "Telemetry .rulesOnly should export redacted rule")
+                let localHit = await thread.memoryStore.applyLocalRule(to: chromeSig)
+                try require(localHit != nil && localHit?.cleanedTitle == "青屿合同原文.pdf", "Learned Chrome rule should clean suffix locally")
+            }
         }
+        // 为设置截图填充直观演示记忆与省流规则（仅限独立临时测试目录）
+        await thread.memoryStore.upsertMainline(
+            shortTitle: "墨咕 V2.2",
+            summary: "打通眼睛与脑子共鸣、飞书深度优化与长期记忆",
+            app: "Xcode",
+            keywords: ["Mokuku", "Thread", "飞书"],
+            focusSecondsDelta: 2400,
+            confidence: 0.92
+        )
+        await thread.memoryStore.upsertAppRule(AppRecognitionRule(
+            appName: "飞书",
+            bundleID: "com.electron.lark",
+            stripSuffixes: [" - 飞书云文档", " - 飞书"],
+            stripPrefixes: ["(1) "],
+            preferredSource: .firstClue,
+            ignoreTitles: ["消息", "搜索", "未读"],
+            rationale: "飞书壳子标题优先取深层群聊/文档线索，零 token 剥离未读角标",
+            confidence: 0.94,
+            learnedCount: 5
+        ))
+        thread.refreshMemoryAndTelemetryUI()
+        try await Task.sleep(for: .milliseconds(80))
         // 核验用户纠偏（刚才判断错了 → 刚才那件已经做完了）
         let corrEngine = ContextEngine(selfPID: -1, selfBundleID: "test.self")
         _ = await corrEngine.observeSignal(ContextSignal(timestamp: 0, pid: 201, appName: "飞书", windowTitle: "上线公告", trigger: .activation))
@@ -355,7 +455,7 @@ enum CompanionHostChecks {
         if let dir = ProcessInfo.processInfo.environment["MOKUKU_THREAD_SETTINGS_RENDER"] {
             let hostView = NSHostingView(rootView: ThreadSettings(thread: thread))
             let win = NSWindow(
-                contentRect: NSRect(x: -4000, y: -4000, width: 580, height: 780),
+                contentRect: NSRect(x: -4000, y: -4000, width: 620, height: 1120),
                 styleMask: [.titled, .closable],
                 backing: .buffered,
                 defer: false
@@ -363,7 +463,7 @@ enum CompanionHostChecks {
             win.contentView = hostView
             win.orderFront(nil)
             hostView.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(120))
+            try await Task.sleep(for: .milliseconds(150))
             hostView.layoutSubtreeIfNeeded()
             if let bitmap = hostView.bitmapImageRepForCachingDisplay(in: hostView.bounds) {
                 hostView.cacheDisplay(in: hostView.bounds, to: bitmap)
@@ -380,7 +480,8 @@ enum CompanionHostChecks {
                 snapshot: demoSnap,
                 left: false,
                 demo: true,
-                animateStars: false
+                animateStars: false,
+                resonanceAside: "返嚟啦？"
             )
             try NativeViewRender.png(preview, size: HUDLayout.baseSize, to: URL(fileURLWithPath: path))
             let pair = HStack(spacing: 16) {

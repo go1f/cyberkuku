@@ -19,6 +19,9 @@ struct ContextSignal: Equatable, Sendable {
     let windowTitle: String
     let section: String
     let documentHint: String
+    let webHostHint: String
+    let clues: [String]
+    let focusedRole: String
     let isEdited: Bool
     let isTransientDialog: Bool
     let isSensitive: Bool
@@ -32,6 +35,9 @@ struct ContextSignal: Equatable, Sendable {
         windowTitle: String = "",
         section: String = "",
         documentHint: String = "",
+        webHostHint: String = "",
+        clues: [String] = [],
+        focusedRole: String = "",
         isEdited: Bool = false,
         isTransientDialog: Bool = false,
         isSensitive: Bool = false,
@@ -44,6 +50,9 @@ struct ContextSignal: Equatable, Sendable {
         self.windowTitle = windowTitle
         self.section = section
         self.documentHint = documentHint
+        self.webHostHint = webHostHint
+        self.clues = clues
+        self.focusedRole = focusedRole
         self.isEdited = isEdited
         self.isTransientDialog = isTransientDialog
         self.isSensitive = isSensitive
@@ -84,10 +93,19 @@ final class ContextEventSource: @unchecked Sendable {
         "密码"
     ]
 
+    private static let maxAncestorHops = 4
+    private static let maxWindowShallowChildren = 8
+    private static let maxToolbarChildren = 8
+    private static let maxToolbarClues = 2
+    private static let maxSubProbeBudget = 8
+    private static let maxClueCount = 4
+    private static let maxClueLength = 48
+
     private static let sensitiveContentKeywords: [String] = [
         "password",
         "passcode",
         "credential",
+        "token",
         "密码",
         "口令",
         "验证码",
@@ -132,10 +150,77 @@ final class ContextEventSource: @unchecked Sendable {
         "AXMenuItem"
     ]
 
+    private static let safeDescriptionRoles: Set<String> = [
+        "AXTab",
+        "AXRadioButton",
+        "AXRow",
+        "AXButton",
+        "AXMenuItem",
+        "AXCell",
+        "AXHeading",
+        "AXPopUpButton",
+        "AXStaticText"
+    ]
+
+    private static let safeToolbarClueRoles: Set<String> = [
+        "AXHeading",
+        "AXStaticText",
+        "AXPopUpButton"
+    ]
+
     private static let safeContainerRoles: Set<String> = [
         "AXTabGroup",
         "AXOutline",
-        "AXList"
+        "AXList",
+        "AXTable"
+    ]
+
+    private static let safeFocusedRoles: Set<String> = [
+        "AXTextArea",
+        "AXTextField",
+        "AXComboBox",
+        "AXWebArea",
+        "AXOutline",
+        "AXTab",
+        "AXTabGroup",
+        "AXGroup",
+        "AXList",
+        "AXTable",
+        "AXRow",
+        "AXRadioButton",
+        "AXButton",
+        "AXScrollArea",
+        "AXSplitGroup",
+        "AXWindow",
+        "AXStaticText",
+        "AXHeading",
+        "AXMenuItem",
+        "AXPopUpButton"
+    ]
+
+    private static let genericDirectoryNames: Set<String> = [
+        "desktop",
+        "documents",
+        "docs",
+        "downloads",
+        "tmp",
+        "temp",
+        "users",
+        "home",
+        "var",
+        "private",
+        "library",
+        "public",
+        "shared",
+        "applications",
+        "volumes",
+        "system",
+        "icloud",
+        "mobile documents",
+        "com~apple~clouddocs",
+        "~",
+        ".",
+        ".."
     ]
 
     private static let dirtyPathKeywords: [String] = [
@@ -214,12 +299,168 @@ final class ContextEventSource: @unchecked Sendable {
         return sensitiveAppKeywords.contains { identity.contains($0) }
     }
 
+    static func isSensitiveText(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        guard !lower.isEmpty else { return false }
+        if sensitiveContentKeywords.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        if lower.range(of: #"(?<![a-z])(?:otp|totp)(?![a-z])"#, options: .regularExpression) != nil {
+            return true
+        }
+        return false
+    }
+
     static func isSensitiveContent(role: String, subrole: String, title: String, section: String) -> Bool {
         if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
             return true
         }
-        let combined = "\(title) \(section)".lowercased()
-        return sensitiveContentKeywords.contains { combined.contains($0) }
+        return isSensitiveText("\(title) \(section)")
+    }
+
+    static func safeFocusedRole(for rawRole: String) -> String {
+        safeFocusedRoles.contains(rawRole) ? rawRole : ""
+    }
+
+    static func normalizeClues(_ raw: [String], excluding: [String]) -> [String] {
+        let normalizedExclusions: [String] = excluding.compactMap { item in
+            let cleaned = stripControlAndCollapseSpaces(item).lowercased()
+            return cleaned.isEmpty ? nil : cleaned
+        }
+
+        var seenLower: Set<String> = []
+        var result: [String] = []
+        result.reserveCapacity(maxClueCount)
+
+        for candidate in raw {
+            let cleaned = stripControlAndCollapseSpaces(candidate)
+            let clipped = String(cleaned.prefix(maxClueLength)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard clipped.count >= 2 else { continue }
+            guard clipped.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) }) else {
+                continue
+            }
+
+            let lower = clipped.lowercased()
+            if normalizedExclusions.contains(where: { $0 == lower || $0.contains(lower) }) {
+                continue
+            }
+            if seenLower.contains(lower) {
+                continue
+            }
+
+            seenLower.insert(lower)
+            result.append(clipped)
+            if result.count >= maxClueCount {
+                break
+            }
+        }
+
+        return result
+    }
+
+    /// 统一完成文档/URL/线索脱敏与全量敏感熔断，供后台采集线程与离线单测共用。
+    static func buildSignal(
+        timestamp: Double,
+        pid: pid_t,
+        bundleID: String?,
+        appName: String,
+        windowRole: String = "",
+        windowSubrole: String = "",
+        focusRole: String = "",
+        focusSubrole: String = "",
+        rawTitle: String = "",
+        rawSection: String = "",
+        rawDocument: String = "",
+        rawWebURL: String = "",
+        rawClues: [String] = [],
+        isEdited: Bool = false,
+        trigger: ContextSignal.Trigger = .heartbeat
+    ) -> ContextSignal {
+        if isSensitiveApp(bundleID: bundleID, appName: appName) {
+            return ContextSignal(
+                timestamp: timestamp,
+                pid: pid,
+                bundleID: bundleID,
+                appName: appName,
+                isSensitive: true,
+                trigger: trigger
+            )
+        }
+
+        let sanitizedDoc = sanitizeDocumentHint(rawDocument)
+        let webHostHint: String
+        if !rawWebURL.isEmpty {
+            webHostHint = sanitizeWebURLString(rawWebURL)
+        } else {
+            let lowerDoc = rawDocument.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if lowerDoc.hasPrefix("https://") || lowerDoc.hasPrefix("http://") {
+                webHostHint = sanitizeWebURLString(rawDocument)
+            } else {
+                webHostHint = ""
+            }
+        }
+
+        var candidateClues = rawClues
+        // 若文档线索携带“父目录/文件名”项目结构，也作为高价值线索补充进 clues（会被 normalizeClues 自动去重）。
+        if sanitizedDoc.contains("/"),
+           !rawDocument.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("http") {
+            candidateClues.append(sanitizedDoc)
+        }
+
+        let normalizedClues = normalizeClues(
+            candidateClues,
+            excluding: [rawTitle, rawSection]
+        )
+
+        let sensitive =
+            isSensitiveContent(role: focusRole, subrole: focusSubrole, title: rawTitle, section: rawSection) ||
+            isSensitiveContent(role: windowRole, subrole: windowSubrole, title: rawDocument, section: sanitizedDoc) ||
+            isSensitiveText(rawWebURL) ||
+            isSensitiveText(webHostHint) ||
+            rawClues.contains(where: isSensitiveText) ||
+            normalizedClues.contains(where: isSensitiveText)
+
+        if sensitive {
+            return ContextSignal(
+                timestamp: timestamp,
+                pid: pid,
+                bundleID: bundleID,
+                appName: appName,
+                windowTitle: "",
+                section: "",
+                documentHint: "",
+                webHostHint: "",
+                clues: [],
+                focusedRole: "",
+                isEdited: false,
+                isTransientDialog: false,
+                isSensitive: true,
+                trigger: trigger
+            )
+        }
+
+        let transient = isTransientDialog(
+            windowRole: windowRole,
+            windowSubrole: windowSubrole,
+            title: rawTitle
+        )
+
+        return ContextSignal(
+            timestamp: timestamp,
+            pid: pid,
+            bundleID: bundleID,
+            appName: appName,
+            windowTitle: rawTitle,
+            section: rawSection,
+            documentHint: sanitizedDoc,
+            webHostHint: webHostHint,
+            clues: normalizedClues,
+            focusedRole: safeFocusedRole(for: focusRole),
+            isEdited: isEdited,
+            isTransientDialog: transient,
+            isSensitive: false,
+            trigger: trigger
+        )
     }
 
     static func isTransientDialog(windowRole: String, windowSubrole: String, title: String) -> Bool {
@@ -271,11 +512,37 @@ final class ContextEventSource: @unchecked Sendable {
         let last = (cleanPath as NSString).lastPathComponent
         guard !last.isEmpty, last != "/", last != ".", last != ".." else { return "" }
         let stem = (last as NSString).deletingPathExtension
-        let candidate = stem.isEmpty ? last : stem
-        return cleanHintText(candidate)
+        let fileCandidate = cleanHintText(stem.isEmpty ? last : stem)
+        guard !fileCandidate.isEmpty else { return "" }
+
+        let components = cleanPath.split(separator: "/").map(String.init)
+        guard components.count >= 2 else { return fileCandidate }
+
+        let parentIndex = components.count - 2
+        let rawParent = components[parentIndex]
+        // 绝不泄露 /Users/<username> 或 /home/<username> 中的用户名目录。
+        if parentIndex >= 1 {
+            let grandParent = components[parentIndex - 1].lowercased()
+            if grandParent == "users" || grandParent == "home" {
+                return fileCandidate
+            }
+        }
+
+        let parent = cleanHintText(rawParent)
+        let parentLower = parent.lowercased()
+        guard parent.count >= 2,
+              !parent.hasPrefix("."),
+              !genericDirectoryNames.contains(parentLower),
+              parentLower != fileCandidate.lowercased(),
+              isCleanPathSegment(parent),
+              !isSensitiveText(parent) else {
+            return fileCandidate
+        }
+
+        return cleanHintText("\(parent)/\(fileCandidate)")
     }
 
-    private static func sanitizeWebURLString(_ raw: String) -> String {
+    static func sanitizeWebURLString(_ raw: String) -> String {
         if let components = URLComponents(string: raw),
            let rawHost = components.host?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawHost.isEmpty {
@@ -366,14 +633,25 @@ final class ContextEventSource: @unchecked Sendable {
         return false
     }
 
-    private static func cleanHintText(_ raw: String) -> String {
-        let cleaned = String(raw.unicodeScalars.filter { scalar in
-            scalar.properties.generalCategory != .format &&
-            scalar.properties.generalCategory != .control
-        })
+    private static func stripControlAndCollapseSpaces(_ raw: String) -> String {
+        let normalizedScalars = raw.unicodeScalars.compactMap { scalar -> UnicodeScalar? in
+            if scalar == "\t" || scalar == "\n" || scalar == "\r" {
+                return " "
+            }
+            if scalar.properties.generalCategory == .format ||
+               scalar.properties.generalCategory == .control {
+                return nil
+            }
+            return scalar
+        }
+        return String(String.UnicodeScalarView(normalizedScalars))
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
-        return String(cleaned.prefix(80))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func cleanHintText(_ raw: String) -> String {
+        String(stripControlAndCollapseSpaces(raw).prefix(80))
     }
 
     // MARK: - 独立 CFRunLoop 后台会话
@@ -816,6 +1094,18 @@ final class ContextEventSource: @unchecked Sendable {
                 focusSubrole = copyStringAttribute(focusedEl, kAXSubroleAttribute)
             }
 
+            if focusRole == "AXSecureTextField" || focusSubrole == "AXSecureTextField" {
+                emit(ContextSignal(
+                    timestamp: now,
+                    pid: pid,
+                    bundleID: bundleID,
+                    appName: appName,
+                    isSensitive: true,
+                    trigger: trigger
+                ))
+                return
+            }
+
             guard let windowEl = copyElementAttribute(appEl, kAXFocusedWindowAttribute) else {
                 let sensitive = ContextEventSource.isSensitiveContent(
                     role: focusRole,
@@ -828,6 +1118,7 @@ final class ContextEventSource: @unchecked Sendable {
                     pid: pid,
                     bundleID: bundleID,
                     appName: appName,
+                    focusedRole: sensitive ? "" : ContextEventSource.safeFocusedRole(for: focusRole),
                     isSensitive: sensitive,
                     trigger: trigger
                 ))
@@ -841,33 +1132,150 @@ final class ContextEventSource: @unchecked Sendable {
             let edited = copyBoolAttribute(windowEl, "AXEdited") ?? false
             let rawDocument = copyDocumentAttribute(windowEl)
 
+            // 窗口本身已命中无痕或敏感字段时立即熔断，不再向下或向上探测任何节点。
+            if ContextEventSource.isSensitiveContent(
+                role: windowRole,
+                subrole: windowSubrole,
+                title: rawTitle,
+                section: rawDocument
+            ) {
+                emit(ContextSignal(
+                    timestamp: now,
+                    pid: pid,
+                    bundleID: bundleID,
+                    appName: appName,
+                    isSensitive: true,
+                    trigger: trigger
+                ))
+                return
+            }
+
             var rawSection = ""
+            var rawWebURL = ""
+            var rawClues: [String] = []
+            var hitSecureChild = false
+
+            // 1. 焦点元素及祖先链浅提取（严格上限 4 层，绝不读 AXValue）
             if let focusedEl {
                 if ContextEventSource.safeSectionRoles.contains(focusRole) {
-                    rawSection = copyStringAttribute(focusedEl, kAXTitleAttribute)
+                    rawSection = copySafeLabel(focusedEl, role: focusRole)
+                } else if focusRole == "AXWebArea" {
+                    rawWebURL = copyURLStringAttribute(focusedEl, "AXURL")
+                    let webTitle = copyStringAttribute(focusedEl, kAXTitleAttribute)
+                    if !webTitle.isEmpty {
+                        rawClues.append(webTitle)
+                    }
                 }
-                if rawSection.isEmpty, let parent = copyElementAttribute(focusedEl, kAXParentAttribute) {
+
+                var cursor: AXUIElement = focusedEl
+                for _ in 0..<ContextEventSource.maxAncestorHops {
+                    guard let parent = copyElementAttribute(cursor, kAXParentAttribute) else { break }
+                    if CFEqual(parent, windowEl) { break }
                     AXUIElementSetMessagingTimeout(parent, ContextEventSource.axTimeoutSeconds)
                     let parentRole = copyStringAttribute(parent, kAXRoleAttribute)
+                    if parentRole == "AXWindow" || parentRole == "AXApplication" { break }
+
                     if ContextEventSource.safeContainerRoles.contains(parentRole) {
-                        var selected: CFArray?
-                        if AXUIElementCopyAttributeValues(
-                            parent,
-                            kAXSelectedChildrenAttribute as CFString,
-                            0,
-                            1,
-                            &selected
-                        ) == .success,
-                           let first = (selected as? [AnyObject])?.first,
-                           CFGetTypeID(first) == AXUIElementGetTypeID() {
-                            let selectedEl = first as! AXUIElement
-                            AXUIElementSetMessagingTimeout(selectedEl, ContextEventSource.axTimeoutSeconds)
-                            let selectedRole = copyStringAttribute(selectedEl, kAXRoleAttribute)
-                            if ContextEventSource.safeSectionRoles.contains(selectedRole) {
-                                rawSection = copyStringAttribute(selectedEl, kAXTitleAttribute)
+                        if let selectedLabel = copyFirstSelectedChildLabel(
+                            from: parent,
+                            hitSecureField: &hitSecureChild
+                        ) {
+                            if rawSection.isEmpty {
+                                rawSection = selectedLabel
                             }
+                            rawClues.append(selectedLabel)
+                        }
+                        if hitSecureChild { break }
+                    } else if parentRole == "AXWebArea" {
+                        if rawWebURL.isEmpty {
+                            rawWebURL = copyURLStringAttribute(parent, "AXURL")
+                        }
+                        let webTitle = copyStringAttribute(parent, kAXTitleAttribute)
+                        if !webTitle.isEmpty {
+                            rawClues.append(webTitle)
                         }
                     }
+
+                    cursor = parent
+                }
+            }
+
+            // 2. 窗口顶层浅探测（最多 8 个直接子节点，每个节点 0.08s 超时）
+            if !hitSecureChild {
+                let topChildren = copyChildrenElements(
+                    windowEl,
+                    maxCount: ContextEventSource.maxWindowShallowChildren
+                )
+                var toolbarCluesAdded = 0
+                var subProbeBudget = ContextEventSource.maxSubProbeBudget
+
+                for child in topChildren {
+                    AXUIElementSetMessagingTimeout(child, ContextEventSource.axTimeoutSeconds)
+                    let childRole = copyStringAttribute(child, kAXRoleAttribute)
+
+                    switch childRole {
+                    case "AXTabGroup":
+                        if let tabTitle = copyFirstSelectedChildLabel(
+                            from: child,
+                            hitSecureField: &hitSecureChild
+                        ) {
+                            rawClues.append(tabTitle)
+                        }
+                        if hitSecureChild { break }
+                        if rawWebURL.isEmpty && subProbeBudget > 0 {
+                            probeShallowWebArea(
+                                in: child,
+                                budget: &subProbeBudget,
+                                rawWebURL: &rawWebURL,
+                                rawClues: &rawClues
+                            )
+                        }
+
+                    case "AXToolbar":
+                        if toolbarCluesAdded < ContextEventSource.maxToolbarClues {
+                            let toolbarItems = copyChildrenElements(
+                                child,
+                                maxCount: ContextEventSource.maxToolbarChildren
+                            )
+                            for item in toolbarItems where toolbarCluesAdded < ContextEventSource.maxToolbarClues {
+                                AXUIElementSetMessagingTimeout(item, ContextEventSource.axTimeoutSeconds)
+                                let itemRole = copyStringAttribute(item, kAXRoleAttribute)
+                                guard ContextEventSource.safeToolbarClueRoles.contains(itemRole) else {
+                                    continue
+                                }
+                                let text = copySafeLabel(item, role: itemRole)
+                                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !trimmed.isEmpty, trimmed.count <= ContextEventSource.maxClueLength {
+                                    rawClues.append(trimmed)
+                                    toolbarCluesAdded += 1
+                                }
+                            }
+                        }
+
+                    case "AXWebArea":
+                        if rawWebURL.isEmpty {
+                            rawWebURL = copyURLStringAttribute(child, "AXURL")
+                        }
+                        let webTitle = copyStringAttribute(child, kAXTitleAttribute)
+                        if !webTitle.isEmpty {
+                            rawClues.append(webTitle)
+                        }
+
+                    case "AXSplitGroup", "AXScrollArea", "AXGroup":
+                        if rawWebURL.isEmpty && subProbeBudget > 0 {
+                            probeShallowWebArea(
+                                in: child,
+                                budget: &subProbeBudget,
+                                rawWebURL: &rawWebURL,
+                                rawClues: &rawClues
+                            )
+                        }
+
+                    default:
+                        break
+                    }
+
+                    if hitSecureChild { break }
                 }
             }
 
@@ -877,55 +1285,142 @@ final class ContextEventSource: @unchecked Sendable {
                 return
             }
 
-            let sanitizedDoc = ContextEventSource.sanitizeDocumentHint(rawDocument)
-            let sensitive = ContextEventSource.isSensitiveContent(
-                role: focusRole,
-                subrole: focusSubrole,
-                title: rawTitle,
-                section: rawSection
-            ) || ContextEventSource.isSensitiveContent(
-                role: windowRole,
-                subrole: windowSubrole,
-                title: rawDocument,
-                section: sanitizedDoc
-            )
-
-            if sensitive {
+            if hitSecureChild {
                 emit(ContextSignal(
                     timestamp: now,
                     pid: pid,
                     bundleID: bundleID,
                     appName: appName,
-                    windowTitle: "",
-                    section: "",
-                    documentHint: "",
-                    isEdited: false,
-                    isTransientDialog: false,
                     isSensitive: true,
                     trigger: trigger
                 ))
                 return
             }
 
-            let transient = ContextEventSource.isTransientDialog(
-                windowRole: windowRole,
-                windowSubrole: windowSubrole,
-                title: rawTitle
-            )
-
-            emit(ContextSignal(
+            let signal = ContextEventSource.buildSignal(
                 timestamp: now,
                 pid: pid,
                 bundleID: bundleID,
                 appName: appName,
-                windowTitle: rawTitle,
-                section: rawSection,
-                documentHint: sanitizedDoc,
+                windowRole: windowRole,
+                windowSubrole: windowSubrole,
+                focusRole: focusRole,
+                focusSubrole: focusSubrole,
+                rawTitle: rawTitle,
+                rawSection: rawSection,
+                rawDocument: rawDocument,
+                rawWebURL: rawWebURL,
+                rawClues: rawClues,
                 isEdited: edited,
-                isTransientDialog: transient,
-                isSensitive: false,
                 trigger: trigger
-            ))
+            )
+            emit(signal)
+        }
+
+        private func copySafeLabel(_ element: AXUIElement, role: String) -> String {
+            let title = copyStringAttribute(element, kAXTitleAttribute)
+            if !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return title
+            }
+            if ContextEventSource.safeDescriptionRoles.contains(role) {
+                return copyStringAttribute(element, kAXDescriptionAttribute)
+            }
+            return ""
+        }
+
+        private func copyFirstSelectedChildLabel(
+            from container: AXUIElement,
+            hitSecureField: inout Bool
+        ) -> String? {
+            var selected: CFArray?
+            guard AXUIElementCopyAttributeValues(
+                container,
+                kAXSelectedChildrenAttribute as CFString,
+                0,
+                1,
+                &selected
+            ) == .success,
+                  let first = (selected as? [AnyObject])?.first,
+                  CFGetTypeID(first) == AXUIElementGetTypeID() else {
+                return nil
+            }
+            let selectedEl = first as! AXUIElement
+            AXUIElementSetMessagingTimeout(selectedEl, ContextEventSource.axTimeoutSeconds)
+            let selectedRole = copyStringAttribute(selectedEl, kAXRoleAttribute)
+            let selectedSubrole = copyStringAttribute(selectedEl, kAXSubroleAttribute)
+            if selectedRole == "AXSecureTextField" || selectedSubrole == "AXSecureTextField" {
+                hitSecureField = true
+                return nil
+            }
+            guard ContextEventSource.safeSectionRoles.contains(selectedRole) ||
+                  ContextEventSource.safeDescriptionRoles.contains(selectedRole) ||
+                  selectedRole == "AXGroup" else {
+                return nil
+            }
+            let label = copySafeLabel(selectedEl, role: selectedRole)
+            let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+
+        private func copyChildrenElements(_ element: AXUIElement, maxCount: Int) -> [AXUIElement] {
+            guard maxCount > 0 else { return [] }
+            var children: CFArray?
+            guard AXUIElementCopyAttributeValues(
+                element,
+                kAXChildrenAttribute as CFString,
+                0,
+                CFIndex(maxCount),
+                &children
+            ) == .success,
+                  let list = children as? [AnyObject] else {
+                return []
+            }
+            var result: [AXUIElement] = []
+            result.reserveCapacity(list.count)
+            for item in list where CFGetTypeID(item) == AXUIElementGetTypeID() {
+                result.append(item as! AXUIElement)
+            }
+            return result
+        }
+
+        private func probeShallowWebArea(
+            in container: AXUIElement,
+            budget: inout Int,
+            rawWebURL: inout String,
+            rawClues: inout [String]
+        ) {
+            guard rawWebURL.isEmpty, budget > 0 else { return }
+            let limit = min(4, budget)
+            let children = copyChildrenElements(container, maxCount: limit)
+            for child in children {
+                guard rawWebURL.isEmpty, budget > 0 else { break }
+                budget -= 1
+                AXUIElementSetMessagingTimeout(child, ContextEventSource.axTimeoutSeconds)
+                let role = copyStringAttribute(child, kAXRoleAttribute)
+                if role == "AXWebArea" {
+                    rawWebURL = copyURLStringAttribute(child, "AXURL")
+                    let webTitle = copyStringAttribute(child, kAXTitleAttribute)
+                    if !webTitle.isEmpty {
+                        rawClues.append(webTitle)
+                    }
+                    break
+                }
+            }
+        }
+
+        private func copyURLStringAttribute(_ element: AXUIElement, _ attribute: String) -> String {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
+                  let value else {
+                return ""
+            }
+            if let url = value as? URL {
+                return String(url.absoluteString.prefix(512))
+            }
+            if let text = value as? String {
+                return String(text.prefix(512))
+            }
+            return ""
         }
 
         private func emit(_ signal: ContextSignal) {
@@ -1063,6 +1558,145 @@ final class ContextEventSource: @unchecked Sendable {
 
         guard sanitizeDocumentHint("mailto:user@example.com").isEmpty,
               sanitizeDocumentHint("file:///").isEmpty else {
+            return false
+        }
+
+        // 4.1 升级后的项目路径脱敏：保留 上级目录/文件名主干，绝不泄露 /Users/<username> 或泛化目录
+        let projectPath = sanitizeDocumentHint(
+            "/Users/kojyufu/OiOiOi/kukusitwhat/Sources/Mokuku/Thread/MokukuThread.swift"
+        )
+        guard projectPath == "Thread/MokukuThread",
+              !projectPath.contains("kojyufu"),
+              !projectPath.contains("Users") else {
+            return false
+        }
+        guard sanitizeDocumentHint("~/Desktop/weekly-notes.md") == "weekly-notes",
+              sanitizeDocumentHint("~/Documents/roadmap.docx") == "roadmap",
+              sanitizeDocumentHint("~/Downloads/archive.zip") == "archive",
+              sanitizeDocumentHint("/tmp/scratch.txt") == "scratch",
+              sanitizeDocumentHint("/Users/alice/private.txt") == "private" else {
+            return false
+        }
+
+        // 4.2 normalizeClues 清洗、去重、过滤过短/纯符号/标题已含项、限 4 条与单条 <= 48 字
+        let longClue = String(repeating: "深度感知上下文线索", count: 8)
+        let clues = normalizeClues(
+            [
+                "\u{200B}  \t",
+                "a",
+                "---",
+                "•••",
+                "MokukuThread.swift",
+                "\u{200B}需求评审\t方案\n",
+                "需求评审 方案",
+                "GitHub",
+                "github",
+                longClue,
+                "Thread/MokukuThread",
+                "会被截断的第五条线索"
+            ],
+            excluding: ["MokukuThread.swift — kukusitwhat", "侧边栏"]
+        )
+        guard clues.count == 4,
+              clues[0] == "需求评审 方案",
+              clues[1] == "GitHub",
+              clues[2].count == maxClueLength,
+              clues[3] == "Thread/MokukuThread" else {
+            return false
+        }
+
+        // 4.3 敏感线索整体熔断 + 新字段默认兼容性
+        let legacySignal = ContextSignal(
+            timestamp: 12,
+            pid: 99,
+            appName: "Xcode",
+            windowTitle: "App.swift",
+            trigger: .activation
+        )
+        guard legacySignal.webHostHint.isEmpty,
+              legacySignal.clues.isEmpty,
+              legacySignal.focusedRole.isEmpty else {
+            return false
+        }
+
+        let fusedByClue = buildSignal(
+            timestamp: 15,
+            pid: 100,
+            bundleID: "com.google.Chrome",
+            appName: "Google Chrome",
+            windowRole: "AXWindow",
+            focusRole: "AXTextArea",
+            rawTitle: "登录中心 - Chrome",
+            rawSection: "安全校验",
+            rawDocument: "/Users/kojyufu/OiOiOi/kukusitwhat/Sources/Mokuku/Thread/MokukuThread.swift",
+            rawWebURL: "https://github.com/go1f/mokuku",
+            rawClues: ["二次验证 OTP 码", "主窗口"],
+            isEdited: true,
+            trigger: .axFocus
+        )
+        guard fusedByClue.isSensitive,
+              fusedByClue.windowTitle.isEmpty,
+              fusedByClue.section.isEmpty,
+              fusedByClue.documentHint.isEmpty,
+              fusedByClue.webHostHint.isEmpty,
+              fusedByClue.clues.isEmpty,
+              fusedByClue.focusedRole.isEmpty,
+              !fusedByClue.isEdited else {
+            return false
+        }
+
+        let fusedByToken = buildSignal(
+            timestamp: 16,
+            pid: 100,
+            bundleID: "com.google.Chrome",
+            appName: "Google Chrome",
+            focusRole: "AXWebArea",
+            rawTitle: "开发者后台",
+            rawClues: ["Access Token 管理"],
+            trigger: .axTitle
+        )
+        guard fusedByToken.isSensitive,
+              fusedByToken.windowTitle.isEmpty,
+              fusedByToken.clues.isEmpty else {
+            return false
+        }
+
+        let richSignal = buildSignal(
+            timestamp: 18,
+            pid: 101,
+            bundleID: "com.microsoft.VSCode",
+            appName: "Visual Studio Code",
+            windowRole: "AXWindow",
+            focusRole: "AXTextArea",
+            rawTitle: "MokukuThread.swift — kukusitwhat",
+            rawSection: "Thread",
+            rawDocument: "/Users/kojyufu/OiOiOi/kukusitwhat/Sources/Mokuku/Thread/MokukuThread.swift",
+            rawWebURL: "https://github.com/go1f/mokuku/pull/42?tab=files#top",
+            rawClues: ["V2.2 架构", "MokukuThread.swift"],
+            isEdited: true,
+            trigger: .axFocus
+        )
+        guard !richSignal.isSensitive,
+              richSignal.webHostHint == "github.com/go1f",
+              richSignal.documentHint == "Thread/MokukuThread",
+              richSignal.focusedRole == "AXTextArea",
+              richSignal.clues.contains("V2.2 架构"),
+              richSignal.clues.contains("Thread/MokukuThread"),
+              !richSignal.clues.contains("MokukuThread.swift") else {
+            return false
+        }
+
+        let unsafeRoleSignal = buildSignal(
+            timestamp: 19,
+            pid: 101,
+            bundleID: "com.apple.Safari",
+            appName: "Safari",
+            focusRole: "AXUnknownPrivateWidget",
+            rawTitle: "Swift Evolution",
+            trigger: .axTitle
+        )
+        guard !unsafeRoleSignal.isSensitive,
+              unsafeRoleSignal.focusedRole.isEmpty else {
             return false
         }
 

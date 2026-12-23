@@ -15,6 +15,8 @@ enum PostureExtension {
             builtIn: true
         ) { context in
             let model = DiagnosticModel()
+            model.presence = context.presence
+            context.presence.setEyesConnected(true)
             let desktop = DesktopCoordinator(model: model, output: context.bubbles)
             desktop.openPostureSettings = context.openSettings
             if context.restoringAtLaunch, model.settings.resumeOnLaunch, !model.profiles.isEmpty,
@@ -26,7 +28,11 @@ enum PostureExtension {
                 makeMenu: { desktop.pluginMenu },
                 openWindow: { desktop.openMain() },
                 allowsCompanionShortcut: { model.settings.companionDoubleClickOpensPreview },
-                stop: { desktop.shutdown(); model.shutdown() }
+                stop: {
+                    desktop.shutdown()
+                    model.shutdown()
+                    context.presence.setEyesConnected(false)
+                }
             )
         }
     }

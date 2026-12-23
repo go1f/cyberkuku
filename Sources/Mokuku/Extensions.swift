@@ -24,11 +24,27 @@ protocol CompanionStage: AnyObject {
 
 extension DesktopPetController: CompanionStage {}
 
+@MainActor
 struct ExtensionContext {
     let companion: CompanionStage?
     let bubbles: BubbleOutput
     let openSettings: () -> Void
     let restoringAtLaunch: Bool
+    let presence: CompanionPresenceHub
+
+    init(
+        companion: CompanionStage?,
+        bubbles: BubbleOutput,
+        openSettings: @escaping () -> Void,
+        restoringAtLaunch: Bool,
+        presence: CompanionPresenceHub? = nil
+    ) {
+        self.companion = companion
+        self.bubbles = bubbles
+        self.openSettings = openSettings
+        self.restoringAtLaunch = restoringAtLaunch
+        self.presence = presence ?? CompanionPresenceHub()
+    }
 }
 
 @MainActor
@@ -104,6 +120,7 @@ final class ExtensionManager: ObservableObject {
     private let registrations: [ExtensionRegistration]
     private let defaults: UserDefaults
     private let bubbles: BubbleHub
+    let presence: CompanionPresenceHub
     private var catalogTask: Task<Void, Never>?
     private let fetchCatalog: @Sendable () async throws -> ExtensionCatalog
     weak var companion: CompanionStage?
@@ -117,10 +134,12 @@ final class ExtensionManager: ObservableObject {
     enum CatalogStatus { case idle, loading, loaded, failed }
 
     init(registrations: [ExtensionRegistration], defaults: UserDefaults, bubbles: BubbleHub,
+         presence: CompanionPresenceHub? = nil,
          fetchCatalog: @escaping @Sendable () async throws -> ExtensionCatalog = { try await ExtensionCatalog.fetch() }) {
         self.registrations = registrations
         self.defaults = defaults
         self.bubbles = bubbles
+        self.presence = presence ?? CompanionPresenceHub(defaults: defaults)
         self.fetchCatalog = fetchCatalog
         installed = defaults.dictionary(forKey: Self.preferenceKey) as? [String: Bool] ?? [:]
     }
@@ -191,7 +210,7 @@ final class ExtensionManager: ObservableObject {
         let output = bubbles.open(entry.id)
         var extensionInstance = entry.activate(ExtensionContext(
             companion: companion, bubbles: output, openSettings: { [weak self] in self?.openSettings(entry.id) },
-            restoringAtLaunch: restoringAtLaunch))
+            restoringAtLaunch: restoringAtLaunch, presence: presence))
         let stop = extensionInstance.stop
         extensionInstance.stop = { output.close(); stop() }
         active[entry.id] = extensionInstance

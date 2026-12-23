@@ -94,6 +94,11 @@ final class PoseWorker {
         } else { throw workerError("缺少本地推理运行时。") }
         if useGPU { process.arguments?.append("--gpu") }
         var environment = ["PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8", "TMPDIR": NSTemporaryDirectory()]
+        if let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            let mplDir = cachesDir.appendingPathComponent("com.kojyufu.mokuku/matplotlib", isDirectory: true)
+            try? FileManager.default.createDirectory(at: mplDir, withIntermediateDirectories: true)
+            environment["MPLCONFIGDIR"] = mplDir.path
+        }
         environment["PYTHONNOUSERSITE"] = "1"
         environment["OMP_NUM_THREADS"] = "2"
         environment["OPENBLAS_NUM_THREADS"] = "2"
@@ -111,8 +116,19 @@ final class PoseWorker {
         guard !cancelled else { cancellationLock.unlock(); throw workerError("肩部启动已取消。") }
         do { try process.run(); cancellationLock.unlock() }
         catch { cancellationLock.unlock(); throw error }
-        let readyData = try inbox.next(timeout: 15)
-        let ready = try JSONSerialization.jsonObject(with: readyData) as? [String: Any]
+        // 首次冷启动时底层第三方库（如 matplotlib 字体缓存）偶发向 stdout 输出非 JSON 提示行，最多跳过 16 行杂音
+        let deadline = Date(timeIntervalSinceNow: 25)
+        var ready: [String: Any]?
+        for _ in 0..<16 {
+            let remaining = max(0.5, deadline.timeIntervalSinceNow)
+            let lineData = try inbox.next(timeout: remaining)
+            let trimmed = String(data: lineData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard trimmed.hasPrefix("{") else { continue }
+            if let parsed = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] {
+                ready = parsed
+                break
+            }
+        }
         guard ready?["ready"] as? Bool == true, ready?["version"] as? String == config.packageVersion else {
             throw workerError(ready?["error"] as? String ?? "肩部后端版本或启动状态不一致。")
         }

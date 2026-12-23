@@ -276,6 +276,8 @@ struct HUDOrbitView: View {
     let demo: Bool
     var animateStars: Bool = true
     var staticTime: Double = 1.8
+    /// 眼睛 × 脑子跨插件共鸣触发的温柔短旁白（如离座归来时的「返嚟啦？」），优先于默认粤语旁白。
+    var resonanceAside: String? = nil
 
     /// 低频粤语冷幽默旁白（满 3 线并行时偶尔轻冒一句）
     private static let cantoneseAsides = ["慢慢嚟…", "又插队？", "唔准抽水"]
@@ -326,16 +328,15 @@ struct HUDOrbitView: View {
                     insideCircleLabel(spec: spec, sx: sx, sy: sy, scale: scale)
                 }
 
-                // 4. 满 3 项时圆弧右下角的极低频手写粤语旁白
-                if specs.count >= 3 {
-                    let aside = Self.cantoneseAsides[abs(snapshot.revision) % Self.cantoneseAsides.count]
-                    let pos = ComicOrbitPath.mirrorIfNeeded(CGPoint(x: 446, y: 566), left: left)
+                // 4. 圆弧右下呼吸区手写粤语旁白（离座归来/接返主线共鸣旁白优先，其次满 3 线并行轻冒一句）
+                if let asideText = resolvedAside(specCount: specs.count) {
+                    let pos = ComicOrbitPath.mirrorIfNeeded(CGPoint(x: 426, y: 526), left: left)
                     MangaOutlinedText(
-                        "「\(aside)」",
-                        font: MokukuTheme.catVoice(size: 14.5 * scale),
-                        fill: MokukuTheme.secondaryInk.opacity(0.88),
+                        "「\(asideText)」",
+                        font: MokukuTheme.catVoice(size: resonanceAside == nil ? 14.5 * scale : 16.5 * scale),
+                        fill: resonanceAside == nil ? MokukuTheme.secondaryInk.opacity(0.88) : MokukuTheme.vermilion,
                         outline: MokukuTheme.mangaPaper,
-                        strokeWidth: 2.2 * scale,
+                        strokeWidth: 2.5 * scale,
                         alignment: .center,
                         lineLimit: 1
                     )
@@ -442,6 +443,14 @@ struct HUDOrbitView: View {
             }
         }
         .position(x: rect.midX, y: rect.midY)
+    }
+
+    private func resolvedAside(specCount: Int) -> String? {
+        if let custom = resonanceAside?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return custom
+        }
+        guard specCount >= 3 else { return nil }
+        return Self.cantoneseAsides[abs(snapshot.revision) % Self.cantoneseAsides.count]
     }
 
     private func timelineTag(_ label: String, accent: Bool, scale: CGFloat) -> some View {

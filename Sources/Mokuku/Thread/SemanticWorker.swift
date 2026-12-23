@@ -16,16 +16,16 @@ enum ModelTrafficMode: String, CaseIterable, Identifiable, Sendable {
         case .off: return "仅本机规则"
         case .low: return "低流量"
         case .smart: return "智能 · 推荐"
-        case .unlimited: return "不限量"
+        case .unlimited: return "不限量 · 深度记忆"
         }
     }
 
     var detail: String {
         switch self {
         case .off: return "完全离线，零网络请求"
-        case .low: return "仅在跨应用边界模糊或长标题难精简时调用"
-        case .smart: return "每次稳定切换合并调用，提炼 4–6 字短标题并跨应用归并"
-        case .unlimited: return "适合本机 Magpie 或高配额服务，更快响应"
+        case .low: return "已学会的分应用本地规则优先省流；仅在跨应用边界模糊或长标题难精简时调用"
+        case .smart: return "稳定切窗合并调用，结合已沉淀的本地规则省流，提炼 4–6 字短标题与跨应用归并"
+        case .unlimited: return "适合本机 Magpie 或高配额服务：高强度分析窗口焦点与应用内线索，持续提炼忙碌主线记忆与分应用省流规则"
         }
     }
 
@@ -34,7 +34,7 @@ enum ModelTrafficMode: String, CaseIterable, Identifiable, Sendable {
         case .off: return 0
         case .low: return 3_000_000_000
         case .smart: return 1_400_000_000
-        case .unlimited: return 550_000_000
+        case .unlimited: return 350_000_000
         }
     }
 }
@@ -240,19 +240,23 @@ enum SemanticKeychain {
 
 enum SemanticPromptCodec {
     private static let systemPrompt = """
-你是 macOS 桌面伴侣 Mokuku（墨咕）的「刚才干嘛来着？」（Thread）任务连续性语义助手。
-只根据给出的当前窗口线索和最多 3 个历史任务，做两件事：
-1. 判断当前窗口是否与某个历史任务属于「同一件事」（例如在 DSH 填付款期限时去 Chrome 查合同或飞书问财务），或是顺手瞥了一眼无关消息/网页（side_look），或是明确的新主线任务（new_task）。
-2. 为当前正在推进的任务提炼一个极简中文漫画短标题（4 到 6 个汉字，如「青屿付款」「修登录跳」「上线公告」「周五演示」），绝不照抄应用名、日期、版本号或文件后缀。
+你是 macOS 桌面伴侣 Mokuku（墨咕）的「刚才干嘛来着？」（Thread）任务连续性与记忆大脑。
+根据给出的当前窗口细粒度线索、最近 3 个历史任务，以及墨咕长期记住的用户忙碌主线（memories），完成以下判断：
+1. 判断当前窗口是否与某个历史任务属于「同一件事」（same_as_task），或是顺手瞥了一眼无关消息/网页（side_look），或是明确的新主线任务（new_task）。
+2. 为当前正在推进的任务提炼极简中文漫画短标题（4 到 6 个汉字，如「青屿付款」「修登录跳」「飞书评审」），绝不照抄应用名、未读角标、日期或文件后缀。
+3. 若识别出用户正在长期推进的忙碌主线，或输入中 deep_distill=true，可补充：
+   - mainline_summary（不超过 32 字，说明用户正在忙什么）与 mainline_keywords（2-5 个短词）；
+   - app_rule（可选）：当发现该应用存在可复用的固定后缀/前缀/空白壳子词或更准确的线索字段时，给出可落盘到本机的省流识别规则，供以后零 token 直接清洗！app_rule 内严禁包含具体人名、邮箱、URL、文件路径或单号。
 
 严格规则：
 - 只输出合法 JSON 对象，不要输出任何额外解释。
 - relation 只能取 "same_as_task"、"new_task"、"side_look" 之一。
-- merge_into_id 仅在 relation 为 "same_as_task" 时填写，且必须严格来自提供的 history[].id 整数列表；其余情况必须为 null。
-- reason 不超过 18 个汉字，仅陈述可核验证据，不得编造“已提交/已批准”。
+- merge_into_id 仅在 relation 为 "same_as_task" 时填写，且必须严格来自 history[].id 整数列表；其余情况为 null。
+- reason 不超过 18 个汉字，仅陈述可核验证据。
+- app_rule.preferred_source 只能取 "windowTitle"|"section"|"documentHint"|"webHostHint"|"firstClue"。无明显可复用规律时 app_rule 填 null。
 
 输出格式：
-{"relation":"new_task","merge_into_id":null,"short_title":"4到6字短标题","reason":"18字内依据"}
+{"relation":"new_task","merge_into_id":null,"short_title":"4到6字短标题","reason":"18字内依据","mainline_summary":"可选32字内主线理解","mainline_keywords":["可选关键词"],"app_rule":null}
 """
 
     struct PayloadTask: Encodable {
@@ -266,14 +270,29 @@ enum SemanticPromptCodec {
         let id: Int
         let title: String
         let app: String
+        let bundle_id: String
         let section: String
         let document: String
+        let web_host: String
+        let clues: [String]
+        let focused_role: String
+        let scene_tag: String
+        let interruption: String
         let edited: Bool
+    }
+
+    struct PayloadMemory: Encodable {
+        let title: String
+        let summary: String
+        let apps: [String]
+        let keywords: [String]
     }
 
     struct UserEnvelope: Encodable {
         let current: PayloadCurrent
         let history: [PayloadTask]
+        let memories: [PayloadMemory]
+        let deep_distill: Bool
     }
 
     struct ChatMessage: Encodable {
@@ -291,19 +310,31 @@ enum SemanticPromptCodec {
     static func buildRequestBody(
         config: SemanticServiceConfig,
         snapshot: ContextSnapshot,
-        signal: ContextSignal?
+        signal: ContextSignal?,
+        memories: [MainlineMemory] = [],
+        enrichment: SignalEnrichment? = nil,
+        deepDistill: Bool = false
     ) throws -> Data {
         let current = snapshot.current ?? ContextTask(id: 0, title: "未知任务", sourceApp: "")
         let historyTasks = Array(snapshot.allReturnable.prefix(3))
 
         let safeSignal: ContextSignal? = (signal?.isSensitive == true) ? nil : signal
+        let safeClues = (safeSignal?.clues ?? [])
+            .filter { !$0.isEmpty && !ContextEventSource.isSensitiveText($0) }
+            .prefix(4)
         let envelope = UserEnvelope(
             current: PayloadCurrent(
                 id: current.id,
                 title: current.title,
                 app: current.sourceApp,
+                bundle_id: safeSignal?.bundleID ?? "",
                 section: safeSignal?.section ?? "",
                 document: safeSignal?.documentHint ?? "",
+                web_host: safeSignal?.webHostHint ?? "",
+                clues: Array(safeClues),
+                focused_role: safeSignal?.focusedRole ?? "",
+                scene_tag: enrichment?.sceneTag ?? snapshot.lastSceneTag,
+                interruption: (enrichment?.interruptionKind ?? snapshot.lastInterruptionKind).rawValue,
                 edited: safeSignal?.isEdited ?? false
             ),
             history: historyTasks.map { task in
@@ -315,7 +346,16 @@ enum SemanticPromptCodec {
                         loc.label.isEmpty ? loc.app : "\(loc.app)·\(loc.label)"
                     }
                 )
-            }
+            },
+            memories: memories.prefix(6).map { mem in
+                PayloadMemory(
+                    title: mem.shortTitle,
+                    summary: mem.summary,
+                    apps: Array(mem.apps.prefix(4)),
+                    keywords: Array(mem.keywords.prefix(6))
+                )
+            },
+            deep_distill: deepDistill
         )
 
         let encoder = JSONEncoder()
@@ -329,7 +369,7 @@ enum SemanticPromptCodec {
                 ChatMessage(role: "user", content: userJSON)
             ],
             temperature: 0.1,
-            max_tokens: 180
+            max_tokens: deepDistill ? 320 : 220
         )
         return try encoder.encode(body)
     }
@@ -338,7 +378,9 @@ enum SemanticPromptCodec {
     static func previewPayload(
         config: SemanticServiceConfig,
         snapshot: ContextSnapshot,
-        signal: ContextSignal?
+        signal: ContextSignal?,
+        memories: [MainlineMemory] = [],
+        enrichment: SignalEnrichment? = nil
     ) -> String {
         let effectiveSnap: ContextSnapshot
         if snapshot.current != nil {
@@ -346,7 +388,14 @@ enum SemanticPromptCodec {
         } else {
             effectiveSnap = sampleTestSnapshot()
         }
-        guard let raw = try? buildRequestBody(config: config, snapshot: effectiveSnap, signal: signal),
+        guard let raw = try? buildRequestBody(
+            config: config,
+            snapshot: effectiveSnap,
+            signal: signal,
+            memories: memories,
+            enrichment: enrichment,
+            deepDistill: config.trafficMode == .unlimited
+        ),
               let obj = try? JSONSerialization.jsonObject(with: raw),
               let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
               let text = String(data: pretty, encoding: .utf8) else {
@@ -403,12 +452,26 @@ enum SemanticPromptCodec {
         let usage: Usage?
     }
 
+    private struct RawAppRulePayload: Decodable {
+        let app_name: String?
+        let bundle_id: String?
+        let preferred_source: String?
+        let strip_suffixes: [String]?
+        let strip_prefixes: [String]?
+        let ignore_titles: [String]?
+        let rationale: String?
+        let confidence: Double?
+    }
+
     private struct RawJudgmentPayload: Decodable {
         let relation: String?
         let merge_into_id: Int?
         let short_title: String?
         let future_hint: String?
         let reason: String?
+        let mainline_summary: String?
+        let mainline_keywords: [String]?
+        let app_rule: RawAppRulePayload?
     }
 
     static func parseChatResponse(
@@ -416,7 +479,9 @@ enum SemanticPromptCodec {
         targetTaskID: Int,
         baseRevision: Int,
         allowedMergeIDs: Set<Int>,
-        promptCharEstimate: Int = 600
+        promptCharEstimate: Int = 600,
+        currentAppName: String = "",
+        currentBundleID: String? = nil
     ) throws -> (judgment: SemanticJudgment, promptTokens: Int, completionTokens: Int) {
         let response = try JSONDecoder().decode(RawChatResponse.self, from: data)
         guard let rawContent = response.choices?.first?.message?.content?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -461,6 +526,13 @@ enum SemanticPromptCodec {
         let cleanedShortTitle = sanitizeShortTitle(decoded.short_title)
         let cleanedFuture = sanitizeShortTitle(decoded.future_hint)
         let cleanedReason = sanitizeReason(decoded.reason)
+        let cleanedSummary = sanitizeSummary(decoded.mainline_summary)
+        let cleanedKeywords = sanitizeKeywords(decoded.mainline_keywords)
+        let suggestedRule = sanitizeAppRule(
+            decoded.app_rule,
+            fallbackAppName: currentAppName,
+            fallbackBundleID: currentBundleID
+        )
 
         let promptTokens = response.usage?.prompt_tokens ?? max(1, promptCharEstimate / 2)
         let completionTokens = response.usage?.completion_tokens ?? max(1, rawContent.count / 2)
@@ -472,9 +544,86 @@ enum SemanticPromptCodec {
             mergeIntoTaskID: mergeID,
             shortTitle: cleanedShortTitle,
             futureHint: cleanedFuture,
-            reason: cleanedReason
+            reason: cleanedReason,
+            mainlineSummary: cleanedSummary,
+            mainlineKeywords: cleanedKeywords,
+            suggestedAppRule: suggestedRule
         )
         return (judgment, promptTokens, completionTokens)
+    }
+
+    private static func sanitizeSummary(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 4, !ContextEventSource.isSensitiveText(trimmed) else { return nil }
+        return trimmed.count > 64 ? String(trimmed.prefix(63)) + "…" : trimmed
+    }
+
+    private static func sanitizeKeywords(_ raw: [String]?) -> [String] {
+        guard let raw else { return [] }
+        var seen: Set<String> = []
+        var out: [String] = []
+        for item in raw {
+            let clean = item
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard (2...18).contains(clean.count), !ContextEventSource.isSensitiveText(clean) else { continue }
+            if seen.insert(clean.lowercased()).inserted {
+                out.append(clean)
+                if out.count >= 6 { break }
+            }
+        }
+        return out
+    }
+
+    private static func sanitizeAppRule(
+        _ raw: RawAppRulePayload?,
+        fallbackAppName: String,
+        fallbackBundleID: String?
+    ) -> AppRecognitionRule? {
+        guard let raw else { return nil }
+        let appName = (raw.app_name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? fallbackAppName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !appName.isEmpty else { return nil }
+
+        let bundleID = (raw.bundle_id?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? fallbackBundleID
+        guard !ContextEventSource.isSensitiveApp(bundleID: bundleID, appName: appName) else { return nil }
+
+        let source = AppRecognitionRule.PreferredSource(rawValue: raw.preferred_source ?? "") ?? .windowTitle
+        let filterTerms: ([String]?) -> [String] = { list in
+            guard let list else { return [] }
+            return list.compactMap { term -> String? in
+                let trimmed = term.replacingOccurrences(of: "\n", with: " ")
+                let nonBlank = trimmed.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !nonBlank.isEmpty, nonBlank.count <= 32, !ContextEventSource.isSensitiveText(nonBlank) else {
+                    return nil
+                }
+                return trimmed
+            }
+        }
+        let suffixes = filterTerms(raw.strip_suffixes)
+        let prefixes = filterTerms(raw.strip_prefixes)
+        let ignores = filterTerms(raw.ignore_titles)
+        // 拒绝空洞无意义的规则建议
+        guard !suffixes.isEmpty || !prefixes.isEmpty || !ignores.isEmpty || source != .windowTitle else {
+            return nil
+        }
+
+        let confidence = min(1.0, max(0.0, raw.confidence ?? 0.72))
+        let rationale = sanitizeReason(raw.rationale)
+        return AppRecognitionRule(
+            appName: appName,
+            bundleID: bundleID,
+            stripSuffixes: suffixes,
+            stripPrefixes: prefixes,
+            preferredSource: source,
+            ignoreTitles: ignores,
+            rationale: rationale,
+            confidence: confidence
+        )
     }
 
     private static func extractOutermostJSONObject(from text: String) -> String {
@@ -522,6 +671,10 @@ actor SemanticWorker {
     private struct PendingRequest {
         let snapshot: ContextSnapshot
         let signal: ContextSignal?
+        let memories: [MainlineMemory]
+        let enrichment: SignalEnrichment?
+        let deepDistill: Bool
+        let dedupKey: String
         let onResult: @Sendable (SemanticJudgment?, SemanticUsageStats) -> Void
     }
 
@@ -581,6 +734,9 @@ actor SemanticWorker {
     func submit(
         snapshot: ContextSnapshot,
         signal: ContextSignal?,
+        memories: [MainlineMemory] = [],
+        enrichment: SignalEnrichment? = nil,
+        localRuleMatched: Bool = false,
         onResult: @escaping @Sendable (SemanticJudgment?, SemanticUsageStats) -> Void
     ) {
         rollDayIfNeeded()
@@ -591,15 +747,31 @@ actor SemanticWorker {
         guard !snapshot.isDemo, let current = snapshot.current else { return }
         if signal?.isSensitive == true || signal?.isTransientDialog == true { return }
 
-        // 低流量模式只对“标题过长 / 仅应用名 / 存在可归并历史”的场景发起调用
-        if config.trafficMode == .low && !shouldCallInLowTrafficMode(snapshot: snapshot, current: current) {
+        // 低流量模式：若已命中本地学会的清洗规则且短标题清楚，直接省流零调用
+        if config.trafficMode == .low && !shouldCallInLowTrafficMode(snapshot: snapshot, current: current, localRuleMatched: localRuleMatched) {
             return
         }
 
-        let dedupKey = "\(snapshot.structuralRevision)|\(current.id)|\(current.title)|\(signal?.section ?? "")"
+        // 不限量·深度记忆模式：纳入网页域与深层 clues，哪怕在同一应用内切换标签/对话也会高频提炼主线记忆与分应用规则
+        let deepDistill = (config.trafficMode == .unlimited)
+        let dedupKey: String
+        if deepDistill {
+            let cluesKey = (signal?.clues ?? []).prefix(3).joined(separator: ",")
+            dedupKey = "\(snapshot.structuralRevision)|\(current.id)|\(current.title)|\(signal?.section ?? "")|\(signal?.webHostHint ?? "")|\(cluesKey)"
+        } else {
+            dedupKey = "\(snapshot.structuralRevision)|\(current.id)|\(current.title)|\(signal?.section ?? "")"
+        }
         guard dedupKey != lastSubmittedKey else { return }
 
-        let request = PendingRequest(snapshot: snapshot, signal: signal, onResult: onResult)
+        let request = PendingRequest(
+            snapshot: snapshot,
+            signal: signal,
+            memories: memories,
+            enrichment: enrichment,
+            deepDistill: deepDistill,
+            dedupKey: dedupKey,
+            onResult: onResult
+        )
         pending = request
 
         debounceTask?.cancel()
@@ -648,10 +820,9 @@ actor SemanticWorker {
     private func drainIfIdle(expectedEpoch: Int) async {
         guard expectedEpoch == epoch, inFlightTask == nil, let next = pending else { return }
         pending = nil
-        guard let current = next.snapshot.current else { return }
+        guard next.snapshot.current != nil else { return }
 
-        let dedupKey = "\(next.snapshot.structuralRevision)|\(current.id)|\(current.title)|\(next.signal?.section ?? "")"
-        lastSubmittedKey = dedupKey
+        lastSubmittedKey = next.dedupKey
 
         let activeConfig = config
         let activeKey = apiKey
@@ -686,7 +857,10 @@ actor SemanticWorker {
             let bodyData = try SemanticPromptCodec.buildRequestBody(
                 config: config,
                 snapshot: request.snapshot,
-                signal: request.signal
+                signal: request.signal,
+                memories: request.memories,
+                enrichment: request.enrichment,
+                deepDistill: request.deepDistill
             )
             let data = try await sendHTTP(endpoint: endpoint, loopback: loopback, apiKey: apiKey, body: bodyData)
             guard expectedEpoch == epoch, !Task.isCancelled else { return }
@@ -697,7 +871,9 @@ actor SemanticWorker {
                 targetTaskID: current.id,
                 baseRevision: request.snapshot.structuralRevision,
                 allowedMergeIDs: allowedIDs,
-                promptCharEstimate: bodyData.count
+                promptCharEstimate: bodyData.count,
+                currentAppName: request.signal?.appName ?? current.sourceApp,
+                currentBundleID: request.signal?.bundleID
             )
 
             rollDayIfNeeded()
@@ -742,7 +918,11 @@ actor SemanticWorker {
         return data
     }
 
-    private func shouldCallInLowTrafficMode(snapshot: ContextSnapshot, current: ContextTask) -> Bool {
+    private func shouldCallInLowTrafficMode(snapshot: ContextSnapshot, current: ContextTask, localRuleMatched: Bool) -> Bool {
+        // 已命中学过的本地清洗规则且标题已够精简时，零调用省流量
+        if localRuleMatched && current.title.count <= 10 && snapshot.allReturnable.isEmpty {
+            return false
+        }
         // 1) 长标题需要精简；2) 仅应用名缺乏语义；3) 存在历史任务可能需要跨应用归并
         if current.shortTitle == nil && current.title.count > 8 { return true }
         if current.title == current.sourceApp && !snapshot.allReturnable.isEmpty { return true }
@@ -872,7 +1052,30 @@ actor SemanticWorker {
             return false
         }
 
-        // 4. 关闭模型时（.off）零请求不变量
+        // 4. V2.2 深度记忆提炼 + 分应用省流规则解析校验
+        let distilledJSON = Data("""
+        {"choices":[{"message":{"content":"{\\"relation\\":\\"new_task\\",\\"merge_into_id\\":null,\\"short_title\\":\\"飞书合同审\\",\\"reason\\":\\"飞书群讨论付款条款\\",\\"mainline_summary\\":\\"推进青屿合同与付款条款评审\\",\\"mainline_keywords\\":[\\"青屿\\",\\"合同\\",\\"付款\\"],\\"app_rule\\":{\\"preferred_source\\":\\"firstClue\\",\\"strip_suffixes\\":[\\" - 飞书\\"],\\"strip_prefixes\\":[\\"(1) \\"],\\"ignore_titles\\":[\\"消息\\",\\"搜索\\"],\\"rationale\\":\\"飞书空壳标题优先取线索\\",\\"confidence\\":0.88}}"}}],"usage":{"prompt_tokens":260,"completion_tokens":64}}
+        """.utf8)
+        guard let parsedDistilled = try? SemanticPromptCodec.parseChatResponse(
+            distilledJSON,
+            targetTaskID: 3,
+            baseRevision: 7,
+            allowedMergeIDs: [],
+            currentAppName: "飞书",
+            currentBundleID: "com.electron.lark"
+        ),
+        parsedDistilled.judgment.shortTitle == "飞书合同审",
+        parsedDistilled.judgment.mainlineSummary == "推进青屿合同与付款条款评审",
+        parsedDistilled.judgment.mainlineKeywords == ["青屿", "合同", "付款"],
+        let rule = parsedDistilled.judgment.suggestedAppRule,
+        rule.bundleID == "com.electron.lark",
+        rule.preferredSource == .firstClue,
+        rule.stripSuffixes == [" - 飞书"],
+        rule.ignoreTitles == ["消息", "搜索"] else {
+            return false
+        }
+
+        // 5. 关闭模型时（.off）零请求不变量
         let worker = SemanticWorker()
         await worker.updateConfig(SemanticServiceConfig(trafficMode: .off), apiKey: "")
         await worker.submit(snapshot: SemanticPromptCodec.sampleTestSnapshot(), signal: nil) { _, _ in }

@@ -65,6 +65,14 @@ final class DiagnosticModel: ObservableObject {
         }
     }
     var onReminderEvent: ((ReminderEvent) -> Void)?
+    weak var presence: CompanionPresenceHub? {
+        didSet {
+            if oldValue !== presence {
+                oldValue?.setEventHandler(id: Self.presenceHandlerID, handler: nil)
+                installPresenceHandler()
+            }
+        }
+    }
     @Published private(set) var previewReminderMessages: [String] = []
     private(set) var previewReminderLayoutSeed: UInt64 = 0
     var onReminderAlertsChanged: ((BubbleSnapshot) -> Void)?
@@ -77,8 +85,13 @@ final class DiagnosticModel: ObservableObject {
     @Published private(set) var firstAnalysisSeconds: Double?
     @Published private(set) var averageAppCPU = 0.0
     private var cpuOrigin = 0.0
+    private static let presenceHandlerID = "posture.diagnostic"
+    private static let maxJawDeferralSeconds: Double = 600.0
+    private static let flowBreakFallbackMinutes: Int = 35
     private var requestedStartAt: Double?
     private var nextJawCheck: Double?
+    private var hasDeferredJawNudge = false
+    private var deferredJawSince: Double?
     var cameraSessionQueue: DispatchQueue { camera.sessionQueue }
     var bodyUsesGPU: Bool { camera.bodyUsesGPU }
     var cameraSession: AVCaptureSession { camera.previewSession }
@@ -142,6 +155,7 @@ final class DiagnosticModel: ObservableObject {
                 self.clearCurrentObservation()
                 self.cancelCalibration(message: "观察已暂停，校准未保存。")
                 self.applyReminderResult(self.reminderEngine.reset())
+                self.clearDeferredJawNudge()
                 self.habitEngine.reset(); self.habitStates = []; self.habitsReliable = false
                 self.oralSamples.cancel(); self.refreshReminderPresentation()
             }
@@ -281,6 +295,7 @@ final class DiagnosticModel: ObservableObject {
         notice = nil
         pendingStart = true
         startTickTimer()
+        installPresenceHandler()
         status = .starting
         settings.resumeOnLaunch = true
         applyReminderResult(reminderEngine.reset())
@@ -301,6 +316,8 @@ final class DiagnosticModel: ObservableObject {
         if saveManualPause { settings.resumeOnLaunch = false }
         applyReminderResult(reminderEngine.reset())
         habitEngine.reset(); habitSummary = "口部观察已暂停"; nextJawCheck = nil
+        clearDeferredJawNudge()
+        presence?.setEventHandler(id: Self.presenceHandlerID, handler: nil)
         habitStates = []; habitsReliable = false; oralSamples.cancel(); refreshReminderPresentation()
     }
     func suspendForSystem(_ reason: MonitoringInterruption) {
@@ -340,6 +357,9 @@ final class DiagnosticModel: ObservableObject {
     }
     func shutdown() {
         tickTimer?.invalidate(); demoTimer?.invalidate(); resumeWork?.cancel()
+        clearDeferredJawNudge()
+        presence?.setEventHandler(id: Self.presenceHandlerID, handler: nil)
+        presence = nil
         camera.shutdown()
         workspaceObservers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
         if let lockObserver { DistributedNotificationCenter.default().removeObserver(lockObserver) }
@@ -405,6 +425,17 @@ final class DiagnosticModel: ObservableObject {
         collector?.consume(packet.observation, metrics: evaluated)
         oralSamples.consume(packet.observation, metrics: evaluated)
         evaluateReminder(packet, metrics: evaluated)
+        if !isDemo && status == .running {
+            let faceDetected = evaluated.faceUsable || packet.observation.faceCount > 0
+            let hasActivePostureStrain = postureChannels.contains { channel in
+                channel.isUnresolved && (channel.hasReminded || channel.accumulatedSeconds >= 10)
+            }
+            presence?.reportCameraPresence(
+                faceDetected: faceDetected,
+                postureStrained: hasActivePostureStrain,
+                at: now
+            )
+        }
         if settings.automaticReminders, collector == nil, !oralSamples.isRecording,
            settings.handMouthMonitoring || settings.experimentalLipMonitoring || settings.experimentalFaceMonitoring
                 || settings.mouthShiftMonitoring || settings.oralPoseMonitoring {
@@ -446,6 +477,7 @@ final class DiagnosticModel: ObservableObject {
     private func tick() {
         if !hasStarted && frame == nil && collector == nil && !oralSamples.isRecording {
             nextJawCheck = nil
+            clearDeferredJawNudge()
             tickTimer?.invalidate()
             tickTimer = nil
             return
@@ -454,14 +486,32 @@ final class DiagnosticModel: ObservableObject {
         if hasStarted, let startedAt { elapsedSeconds = now - startedAt }
         if hasStarted, elapsedSeconds > 0 { averageAppCPU = max(0, (processCPUSeconds() - cpuOrigin) / elapsedSeconds * 100) }
         if !isDemo, status == .running, settings.automaticReminders, settings.jawSelfCheck,
-           collector == nil, !oralSamples.isRecording, observationIsFresh, metrics?.faceUsable == true,
-           abs(metrics?.yaw ?? 90) <= 20 {
-            if nextJawCheck == nil { nextJawCheck = now + settings.tuning.normalized.jawCheckSeconds }
-            if let due = nextJawCheck, now >= due {
-                onReminderEvent?(.nudge("放松下颌"))
-                nextJawCheck = now + settings.tuning.normalized.jawCheckSeconds
+           collector == nil, !oralSamples.isRecording {
+            if observationIsFresh, metrics?.faceUsable == true, abs(metrics?.yaw ?? 90) <= 20 {
+                if nextJawCheck == nil { nextJawCheck = now + settings.tuning.normalized.jawCheckSeconds }
+                let jawDue = (nextJawCheck.map { now >= $0 } ?? false) || hasDeferredJawNudge
+                if jawDue {
+                    let canDefer = presence?.shouldDeferGentleNudge(now: now) == true
+                    let deferredStart = deferredJawSince ?? now
+                    if canDefer && now - deferredStart < Self.maxJawDeferralSeconds {
+                        deferredJawSince = deferredStart
+                        hasDeferredJawNudge = true
+                    } else {
+                        onReminderEvent?(.nudge("放松下颌"))
+                        clearDeferredJawNudge()
+                        nextJawCheck = now + settings.tuning.normalized.jawCheckSeconds
+                    }
+                }
+            } else {
+                nextJawCheck = nil
+                if presence?.isSeated == false {
+                    clearDeferredJawNudge()
+                }
             }
-        } else { nextJawCheck = nil }
+        } else {
+            nextJawCheck = nil
+            clearDeferredJawNudge()
+        }
         if let timestamp = frame?.observation.timestamp, now - timestamp > 1 {
             clearCurrentObservation()
             analysisHz = 0
@@ -497,6 +547,33 @@ final class DiagnosticModel: ObservableObject {
             }
         }
     }
+    private func installPresenceHandler() {
+        presence?.setEventHandler(id: Self.presenceHandlerID) { [weak self] event in
+            self?.handlePresenceEvent(event)
+        }
+    }
+
+    private func clearDeferredJawNudge() {
+        hasDeferredJawNudge = false
+        deferredJawSince = nil
+    }
+
+    private func handlePresenceEvent(_ event: PresenceEvent) {
+        guard case .flowBreakOpportunity(let mins) = event else { return }
+        guard !isDemo, status == .running, settings.automaticReminders,
+              collector == nil, !oralSamples.isRecording else {
+            return
+        }
+        let seated = presence?.isSeated ?? true
+        guard hasDeferredJawNudge || (mins >= Self.flowBreakFallbackMinutes && seated) else {
+            return
+        }
+        onReminderEvent?(.nudge("盯咗 \(mins) 分钟，松下下颌同膊头先"))
+        clearDeferredJawNudge()
+        let now = ProcessInfo.processInfo.systemUptime
+        nextJawCheck = settings.jawSelfCheck ? (now + settings.tuning.normalized.jawCheckSeconds) : nil
+    }
+
     private func clearCurrentObservation() { frame = nil; metrics = nil; observationIsFresh = false; monitoringBaseline = nil }
     func setRendering(image: Bool, skeleton: Bool) {
         renderingImageRequested = image; renderingSkeletonRequested = skeleton
@@ -597,7 +674,7 @@ final class DiagnosticModel: ObservableObject {
     }
     private func resetStats() {
         frameCount = 0; faceValidCount = 0; shoulderValidCount = 0
-        firstVideoSeconds = nil; firstAnalysisSeconds = nil; nextJawCheck = nil; habitEngine.reset()
+        firstVideoSeconds = nil; firstAnalysisSeconds = nil; nextJawCheck = nil; clearDeferredJawNudge(); habitEngine.reset()
         habitStates = []; habitsReliable = false
         cpuOrigin = processCPUSeconds(); averageAppCPU = 0
         judgmentSampleCounts = [:]

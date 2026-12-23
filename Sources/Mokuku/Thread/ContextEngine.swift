@@ -26,6 +26,9 @@ struct SemanticJudgment: Equatable, Sendable {
     let shortTitle: String?
     let futureHint: String?
     let reason: String
+    let mainlineSummary: String?
+    let mainlineKeywords: [String]
+    let suggestedAppRule: AppRecognitionRule?
 
     init(
         targetTaskID: Int,
@@ -34,7 +37,10 @@ struct SemanticJudgment: Equatable, Sendable {
         mergeIntoTaskID: Int? = nil,
         shortTitle: String? = nil,
         futureHint: String? = nil,
-        reason: String = ""
+        reason: String = "",
+        mainlineSummary: String? = nil,
+        mainlineKeywords: [String] = [],
+        suggestedAppRule: AppRecognitionRule? = nil
     ) {
         self.targetTaskID = targetTaskID
         self.baseRevision = baseRevision
@@ -43,6 +49,9 @@ struct SemanticJudgment: Equatable, Sendable {
         self.shortTitle = shortTitle
         self.futureHint = futureHint
         self.reason = reason
+        self.mainlineSummary = mainlineSummary
+        self.mainlineKeywords = mainlineKeywords
+        self.suggestedAppRule = suggestedAppRule
     }
 }
 
@@ -109,6 +118,8 @@ struct ContextSnapshot: Equatable, Sendable {
     let justInterrupted: Bool
     let isDemo: Bool
     let structuralRevision: Int
+    let lastInterruptionKind: InterruptionKind
+    let lastSceneTag: String
 
     init(
         revision: Int,
@@ -118,7 +129,9 @@ struct ContextSnapshot: Equatable, Sendable {
         candidate: ContextTask?,
         justInterrupted: Bool,
         isDemo: Bool,
-        structuralRevision: Int = 0
+        structuralRevision: Int = 0,
+        lastInterruptionKind: InterruptionKind = .none,
+        lastSceneTag: String = ""
     ) {
         self.revision = revision
         self.current = current
@@ -128,6 +141,8 @@ struct ContextSnapshot: Equatable, Sendable {
         self.justInterrupted = justInterrupted
         self.isDemo = isDemo
         self.structuralRevision = structuralRevision
+        self.lastInterruptionKind = lastInterruptionKind
+        self.lastSceneTag = lastSceneTag
     }
 
     static let empty = ContextSnapshot(
@@ -139,6 +154,12 @@ struct ContextSnapshot: Equatable, Sendable {
     var allReturnable: [ContextTask] {
         (primaryReturn.map { [$0] } ?? []) + recent
     }
+}
+
+struct FocusMetrics: Equatable, Sendable {
+    let taskID: Int?
+    let continuousSeconds: Double
+    let rapidSwitchCount2Min: Int
 }
 
 /// 单一真相源上下文状态机：负责过滤自身窗口、稳定确认切换、跨应用同任务归并、
@@ -178,6 +199,9 @@ actor ContextEngine {
     private var pendingSince: Double = 0
     private var candidateTask: ContextTask?
     private var started: Double = 0
+    private var switchTimestamps: [Double] = []
+    private var lastInterruptionKind: InterruptionKind = .none
+    private var lastSceneTag: String = ""
 
     init(
         selfPID: pid_t = ProcessInfo.processInfo.processIdentifier,
@@ -188,33 +212,74 @@ actor ContextEngine {
     }
 
     func observe(_ item: FocusItem?, pid: pid_t?, bundleID: String?, at time: Double) -> ContextSnapshot {
-        observeCore(item, pid: pid, bundleID: bundleID, at: time, location: nil)
+        observeCore(item, pid: pid, bundleID: bundleID, at: time, location: nil, interruptionKind: .none, sceneTag: "")
     }
 
-    func observeSignal(_ signal: ContextSignal) -> ContextSnapshot {
+    func observeSignal(_ signal: ContextSignal, localRule: AppliedRuleResult? = nil) -> ContextSnapshot {
         let pid: pid_t? = signal.pid > 0 ? signal.pid : nil
         if isSelfProcess(pid: pid, bundleID: signal.bundleID) {
             return snapshot(justInterrupted: false)
         }
         if signal.isSensitive {
-            return observeCore(nil, pid: pid, bundleID: signal.bundleID, at: signal.timestamp, location: nil)
+            return observeCore(nil, pid: pid, bundleID: signal.bundleID, at: signal.timestamp, location: nil, interruptionKind: .none, sceneTag: "")
         }
         if signal.isTransientDialog {
             return snapshot(justInterrupted: false)
         }
 
-        let trimmedApp = signal.appName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let candidates = [
-            signal.windowTitle.trimmingCharacters(in: .whitespacesAndNewlines),
-            signal.documentHint.trimmingCharacters(in: .whitespacesAndNewlines),
-            signal.section.trimmingCharacters(in: .whitespacesAndNewlines)
-        ].filter { !$0.isEmpty }
+        // 深度识别外部打断因素（系统通知 / 快捷启动器 / 通话 / 即时消息）与飞书真实子场景
+        let enrichment = InterruptionAndFeishuAnalyzer.analyze(
+            bundleID: signal.bundleID,
+            appName: signal.appName,
+            windowTitle: signal.windowTitle,
+            section: signal.section,
+            documentHint: signal.documentHint,
+            webHostHint: signal.webHostHint,
+            clues: signal.clues
+        )
 
-        if trimmedApp.isEmpty && candidates.isEmpty {
-            return observeCore(nil, pid: pid, bundleID: signal.bundleID, at: signal.timestamp, location: nil)
+        if localRule?.shouldIgnore == true || enrichment.shouldIgnoreAsMicroSwitch {
+            return snapshot(justInterrupted: false)
         }
 
-        // 优先 windowTitle，为空（或仅剩噪音后缀）时依次回退 documentHint、section。
+        let trimmedApp = signal.appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        var rawCandidates: [String] = []
+        if let rule = localRule, !rule.shouldIgnore {
+            let cleaned = rule.cleanedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty {
+                rawCandidates.append(cleaned)
+            }
+        }
+        let enrichedSubject = enrichment.cleanSubject.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !enrichedSubject.isEmpty {
+            rawCandidates.append(enrichedSubject)
+        }
+        let docHint = signal.documentHint.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !docHint.isEmpty {
+            rawCandidates.append(docHint)
+        }
+        let sec = signal.section.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sec.isEmpty {
+            rawCandidates.append(sec)
+        }
+        if enrichment.feishuScene == nil {
+            for clue in signal.clues {
+                let c = clue.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !c.isEmpty {
+                    rawCandidates.append(c)
+                    break
+                }
+            }
+        }
+
+        var seen: Set<String> = []
+        let candidates = rawCandidates.filter { seen.insert($0).inserted }
+
+        if trimmedApp.isEmpty && candidates.isEmpty {
+            return observeCore(nil, pid: pid, bundleID: signal.bundleID, at: signal.timestamp, location: nil, interruptionKind: .none, sceneTag: "")
+        }
+
+        // 优先命中本地省流规则 / 飞书深度提纯主题，为空时依次回退 documentHint、section、clues。
         var chosenItem: FocusItem?
         var chosenLabel = ""
         for rawCandidate in candidates {
@@ -241,7 +306,25 @@ actor ContextEngine {
             location = nil
         }
 
-        return observeCore(item, pid: pid, bundleID: signal.bundleID, at: signal.timestamp, location: location)
+        return observeCore(
+            item,
+            pid: pid,
+            bundleID: signal.bundleID,
+            at: signal.timestamp,
+            location: location,
+            interruptionKind: enrichment.interruptionKind,
+            sceneTag: enrichment.sceneTag
+        )
+    }
+
+    func focusMetrics(at now: Double) -> FocusMetrics {
+        pruneSwitchTimestamps(at: now)
+        let continuous = history.isEmpty ? 0 : max(0, now - started)
+        return FocusMetrics(
+            taskID: history.first?.id,
+            continuousSeconds: continuous,
+            rapidSwitchCount2Min: switchTimestamps.count
+        )
     }
 
     func applySemanticJudgment(_ judgment: SemanticJudgment) -> ContextSnapshot {
@@ -498,6 +581,9 @@ actor ContextEngine {
         interrupted.removeAll()
         userCorrectedTaskIDs.removeAll()
         userMergedPairs.removeAll()
+        switchTimestamps.removeAll()
+        lastInterruptionKind = .none
+        lastSceneTag = ""
         pending = nil
         pendingSince = 0
         candidateTask = nil
@@ -522,7 +608,9 @@ actor ContextEngine {
         pid: pid_t?,
         bundleID: String?,
         at time: Double,
-        location: TaskLocation?
+        location: TaskLocation?,
+        interruptionKind: InterruptionKind,
+        sceneTag: String
     ) -> ContextSnapshot {
         if isSelfProcess(pid: pid, bundleID: bundleID) {
             return snapshot(justInterrupted: false)
@@ -562,6 +650,8 @@ actor ContextEngine {
             if let location {
                 _ = recordLocation(location, into: &history[0])
             }
+            lastInterruptionKind = interruptionKind
+            lastSceneTag = sceneTag
             revision += 1
             return snapshot(justInterrupted: false)
         }
@@ -584,6 +674,8 @@ actor ContextEngine {
             nextID += 1
             history.append(entry)
             started = time
+            lastInterruptionKind = interruptionKind
+            lastSceneTag = sceneTag
             revision += 1
             structuralRevision += 1
             return snapshot(justInterrupted: false)
@@ -665,10 +757,22 @@ actor ContextEngine {
             justInterrupted = true
         }
 
+        recordSwitchTimestamp(at: time)
         started = time
+        lastInterruptionKind = interruptionKind
+        lastSceneTag = sceneTag
         revision += 1
         structuralRevision += 1
         return snapshot(justInterrupted: justInterrupted)
+    }
+
+    private func recordSwitchTimestamp(at now: Double) {
+        pruneSwitchTimestamps(at: now)
+        switchTimestamps.append(now)
+    }
+
+    private func pruneSwitchTimestamps(at now: Double) {
+        switchTimestamps.removeAll { now - $0 > 120.0 || $0 > now }
     }
 
     private func findMatchedIndex(for item: FocusItem) -> Int? {
@@ -862,7 +966,9 @@ actor ContextEngine {
             candidate: candidateTask,
             justInterrupted: justInterrupted,
             isDemo: false,
-            structuralRevision: structuralRevision
+            structuralRevision: structuralRevision,
+            lastInterruptionKind: lastInterruptionKind,
+            lastSceneTag: lastSceneTag
         )
     }
 
@@ -1284,6 +1390,67 @@ actor ContextEngine {
         guard afterRemoveLast.current == nil,
               afterRemoveLast.primaryReturn == nil,
               afterRemoveLast.structuralRevision == afterDistraction.structuralRevision + 1 else { return false }
+
+        // 9. V2.2 飞书深度优化 + 打断源过滤 + 本地规则接管 + 连续专注与切窗频次度量
+        let v22Engine = ContextEngine(selfPID: ownPID, selfBundleID: ownBundle)
+        let workA = await v22Engine.observeSignal(ContextSignal(
+            timestamp: 0, pid: 8001, bundleID: "com.apple.dt.Xcode", appName: "Xcode",
+            windowTitle: "MokukuThread.swift", trigger: .activation
+        ))
+        guard let workAID = workA.current?.id, workA.current?.title == "MokukuThread.swift" else { return false }
+
+        // 通知中心、Raycast、飞书空壳窗口均不污染当前主线
+        let afterNotif = await v22Engine.observeSignal(ContextSignal(
+            timestamp: 4, pid: 8099, bundleID: "com.apple.notificationcenterui", appName: "通知中心",
+            windowTitle: "新消息", trigger: .activation
+        ))
+        let afterRaycast = await v22Engine.observeSignal(ContextSignal(
+            timestamp: 6, pid: 8098, bundleID: "com.raycast.macos", appName: "Raycast",
+            windowTitle: "", trigger: .activation
+        ))
+        let afterFeishuShell = await v22Engine.observeSignal(ContextSignal(
+            timestamp: 9, pid: 8097, bundleID: "com.electron.lark", appName: "飞书",
+            windowTitle: "(7) 飞书", section: "消息", clues: ["未读", "搜索"], trigger: .activation
+        ))
+        guard afterNotif.current?.id == workAID,
+              afterRaycast.current?.id == workAID,
+              afterFeishuShell.current?.id == workAID else { return false }
+
+        // 飞书带线索群聊准确抽出「青屿合同评审群」并标记为 quickChat，保护原主线
+        _ = await v22Engine.observeSignal(ContextSignal(
+            timestamp: 12, pid: 8097, bundleID: "com.electron.lark", appName: "飞书",
+            windowTitle: "(12) 飞书", section: "消息", clues: ["全部", "青屿合同评审群", "搜索"], trigger: .activation
+        ))
+        let feishuGroup = await v22Engine.observeSignal(ContextSignal(
+            timestamp: 14.5, pid: 8097, bundleID: "com.electron.lark", appName: "飞书",
+            windowTitle: "(12) 飞书", section: "消息", clues: ["全部", "青屿合同评审群", "搜索"], trigger: .heartbeat
+        ))
+        guard feishuGroup.current?.title == "青屿合同评审群",
+              feishuGroup.primaryReturn?.id == workAID,
+              feishuGroup.lastInterruptionKind == .quickChat,
+              feishuGroup.lastSceneTag == "飞书·消息" else { return false }
+
+        // 本地学到的分应用省流规则（忽略空白页 + 清洗标题）优先于原始标题
+        let ignoredByRule = await v22Engine.observeSignal(
+            ContextSignal(timestamp: 18, pid: 8002, bundleID: "com.google.Chrome", appName: "Google Chrome", windowTitle: "新标签页 - Google Chrome", trigger: .activation),
+            localRule: AppliedRuleResult(cleanedTitle: "", shouldIgnore: true, ruleID: "com.google.chrome", confidence: 0.9)
+        )
+        guard ignoredByRule.current?.title == "青屿合同评审群" else { return false }
+
+        _ = await v22Engine.observeSignal(
+            ContextSignal(timestamp: 20, pid: 8002, bundleID: "com.google.Chrome", appName: "Google Chrome", windowTitle: "(2) Q4 架构评审 - Personal - Google Chrome", trigger: .activation),
+            localRule: AppliedRuleResult(cleanedTitle: "Q4 架构评审", shouldIgnore: false, ruleID: "com.google.chrome", confidence: 0.9)
+        )
+        let cleanedByRule = await v22Engine.observeSignal(
+            ContextSignal(timestamp: 22.5, pid: 8002, bundleID: "com.google.Chrome", appName: "Google Chrome", windowTitle: "(2) Q4 架构评审 - Personal - Google Chrome", trigger: .heartbeat),
+            localRule: AppliedRuleResult(cleanedTitle: "Q4 架构评审", shouldIgnore: false, ruleID: "com.google.chrome", confidence: 0.9)
+        )
+        guard cleanedByRule.current?.title == "Q4 架构评审" else { return false }
+
+        let metrics = await v22Engine.focusMetrics(at: 52.5)
+        guard metrics.taskID == cleanedByRule.current?.id,
+              abs(metrics.continuousSeconds - 30.0) < 0.1,
+              metrics.rapidSwitchCount2Min == 2 else { return false }
 
         return true
     }
