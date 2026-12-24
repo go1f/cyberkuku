@@ -4,6 +4,15 @@ import Foundation
 // MARK: - 忙碌主线记忆 & 省流分应用窗口规则
 
 /// 墨咕长期记住的「用户正在忙碌的主线」摘要，仅存本地，用于跨会话理解上下文。
+enum MainlineUpdateKind: Sendable {
+    /// 用户真实独立切入该主线一次（计入 distinctEpisodes）
+    case episodeStart
+    /// 活跃心跳/切窗/离座/退出时的时长增量结账（不递增 distinctEpisodes）
+    case durationHeartbeat
+    /// 大模型异步润色或补充摘要/关键词（只递增 semanticUpdates，绝不虚增进入次数）
+    case semanticPolish
+}
+
 struct MainlineMemory: Codable, Equatable, Identifiable, Sendable {
     let id: String
     var shortTitle: String
@@ -12,8 +21,24 @@ struct MainlineMemory: Codable, Equatable, Identifiable, Sendable {
     var keywords: [String]
     var totalFocusSeconds: Double
     var sessionHits: Int
+    var distinctEpisodes: Int
+    var semanticUpdates: Int
     var lastActiveAt: Date
     var confidence: Double
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case shortTitle
+        case summary
+        case apps
+        case keywords
+        case totalFocusSeconds
+        case sessionHits
+        case distinctEpisodes
+        case semanticUpdates
+        case lastActiveAt
+        case confidence
+    }
 
     init(
         id: String = UUID().uuidString,
@@ -23,6 +48,8 @@ struct MainlineMemory: Codable, Equatable, Identifiable, Sendable {
         keywords: [String] = [],
         totalFocusSeconds: Double = 0,
         sessionHits: Int = 1,
+        distinctEpisodes: Int? = nil,
+        semanticUpdates: Int = 0,
         lastActiveAt: Date = Date(),
         confidence: Double = 0.75
     ) {
@@ -33,8 +60,26 @@ struct MainlineMemory: Codable, Equatable, Identifiable, Sendable {
         self.keywords = keywords
         self.totalFocusSeconds = totalFocusSeconds
         self.sessionHits = sessionHits
+        self.distinctEpisodes = max(0, distinctEpisodes ?? sessionHits)
+        self.semanticUpdates = max(0, semanticUpdates)
         self.lastActiveAt = lastActiveAt
         self.confidence = confidence
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.shortTitle = try c.decode(String.self, forKey: .shortTitle)
+        self.summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        self.apps = try c.decodeIfPresent([String].self, forKey: .apps) ?? []
+        self.keywords = try c.decodeIfPresent([String].self, forKey: .keywords) ?? []
+        self.totalFocusSeconds = try c.decodeIfPresent(Double.self, forKey: .totalFocusSeconds) ?? 0
+        let decodedHits = try c.decodeIfPresent(Int.self, forKey: .sessionHits) ?? 1
+        self.sessionHits = max(0, decodedHits)
+        self.distinctEpisodes = max(0, try c.decodeIfPresent(Int.self, forKey: .distinctEpisodes) ?? decodedHits)
+        self.semanticUpdates = max(0, try c.decodeIfPresent(Int.self, forKey: .semanticUpdates) ?? 0)
+        self.lastActiveAt = try c.decodeIfPresent(Date.self, forKey: .lastActiveAt) ?? Date()
+        self.confidence = try c.decodeIfPresent(Double.self, forKey: .confidence) ?? 0.75
     }
 }
 
@@ -342,6 +387,7 @@ actor ThreadMemoryStore {
         keywords: [String],
         focusSecondsDelta: Double,
         confidence: Double,
+        updateKind: MainlineUpdateKind = .episodeStart,
         now: Date = Date()
     ) {
         let cleanTitle = Self.cleanText(shortTitle, maxLength: 28)
@@ -358,22 +404,37 @@ actor ThreadMemoryStore {
 
         if let idx = findMatchingMainlineIndex(shortTitle: cleanTitle, keywords: cleanKeywords) {
             var existing = mainlines[idx]
-            if clampedConfidence >= existing.confidence {
-                existing.shortTitle = cleanTitle
-            }
-            if !cleanSummary.isEmpty {
-                existing.summary = cleanSummary
-            }
-            if !cleanApp.isEmpty {
+            if updateKind != .durationHeartbeat {
+                if clampedConfidence >= existing.confidence {
+                    existing.shortTitle = cleanTitle
+                }
+                if !cleanSummary.isEmpty {
+                    existing.summary = cleanSummary
+                }
+                if !cleanApp.isEmpty {
+                    existing.apps = Self.mergeUnique(existing.apps, [cleanApp], maxItems: 6)
+                }
+                existing.keywords = Self.mergeUnique(existing.keywords, cleanKeywords, maxItems: 12)
+                existing.confidence = min(1.0, max(existing.confidence, clampedConfidence) + (updateKind == .episodeStart ? 0.02 : 0.01))
+            } else if !cleanApp.isEmpty {
                 existing.apps = Self.mergeUnique(existing.apps, [cleanApp], maxItems: 6)
             }
-            existing.keywords = Self.mergeUnique(existing.keywords, cleanKeywords, maxItems: 12)
             existing.totalFocusSeconds += delta
-            existing.sessionHits += 1
             existing.lastActiveAt = max(existing.lastActiveAt, now)
-            existing.confidence = min(1.0, max(existing.confidence, clampedConfidence) + 0.02)
+            switch updateKind {
+            case .episodeStart:
+                existing.distinctEpisodes += 1
+                existing.sessionHits += 1
+            case .durationHeartbeat:
+                break
+            case .semanticPolish:
+                existing.semanticUpdates += 1
+            }
             mainlines[idx] = existing
         } else {
+            if updateKind == .durationHeartbeat && delta < 20 {
+                return
+            }
             let item = MainlineMemory(
                 id: UUID().uuidString,
                 shortTitle: cleanTitle,
@@ -382,6 +443,8 @@ actor ThreadMemoryStore {
                 keywords: cleanKeywords,
                 totalFocusSeconds: delta,
                 sessionHits: 1,
+                distinctEpisodes: 1,
+                semanticUpdates: updateKind == .semanticPolish ? 1 : 0,
                 lastActiveAt: now,
                 confidence: clampedConfidence
             )
@@ -577,7 +640,7 @@ actor ThreadMemoryStore {
             let age = now.timeIntervalSince(item.lastActiveAt)
             guard age > Self.staleWindowSeconds else { return false }
             // 超过 14 天不活跃且低权重的主线自动清理。
-            let isLowWeight = item.totalFocusSeconds < 1800 && item.sessionHits < 5 && item.confidence < 0.85
+            let isLowWeight = item.totalFocusSeconds < 1800 && item.distinctEpisodes < 5 && item.confidence < 0.85
             return isLowWeight
         }
 
@@ -593,7 +656,7 @@ actor ThreadMemoryStore {
         let ageHours = max(0, now.timeIntervalSince(item.lastActiveAt) / 3600.0)
         let recency = 1.0 / (1.0 + ageHours / 18.0)
         let focusMinutes = max(0, item.totalFocusSeconds) / 60.0
-        let focusWeight = log2(1.0 + focusMinutes) + 0.25 * Double(min(item.sessionHits, 20))
+        let focusWeight = log2(1.0 + focusMinutes) + 0.25 * Double(min(item.distinctEpisodes, 20))
         return recency * max(0.5, focusWeight) * max(0.4, item.confidence)
     }
 
@@ -800,6 +863,27 @@ struct ExperienceTelemetryExport: Codable, Equatable, Sendable {
     let stats: ExperienceTelemetryStats
     let rules: [RedactedAppRule]
     let samples: [RedactedContextSample]
+    let attentionSummary: RedactedAttentionSummary?
+
+    init(
+        schemaVersion: Int,
+        appVersion: String,
+        exportedAt: Date,
+        level: ExperienceTelemetryLevel,
+        stats: ExperienceTelemetryStats,
+        rules: [RedactedAppRule],
+        samples: [RedactedContextSample],
+        attentionSummary: RedactedAttentionSummary? = nil
+    ) {
+        self.schemaVersion = schemaVersion
+        self.appVersion = appVersion
+        self.exportedAt = exportedAt
+        self.level = level
+        self.stats = stats
+        self.rules = rules
+        self.samples = samples
+        self.attentionSummary = attentionSummary
+    }
 }
 
 /// 强脱敏器：彻底抹除邮箱、URL、本地路径、长数字/单号/手机号/UUID/token 及私人文件名。
@@ -1198,16 +1282,17 @@ actor ExperienceTelemetryStore {
         persist()
     }
 
-    func previewJSON(appVersion: String) -> String {
-        guard let data = try? exportData(appVersion: appVersion),
+    func previewJSON(appVersion: String, attentionSummary: RedactedAttentionSummary? = nil) -> String {
+        guard let data = try? exportData(appVersion: appVersion, attentionSummary: attentionSummary),
               let text = String(data: data, encoding: .utf8) else {
             return "{}"
         }
         return text
     }
 
-    func exportData(appVersion: String) throws -> Data {
+    func exportData(appVersion: String, attentionSummary: RedactedAttentionSummary? = nil) throws -> Data {
         let exportedSamples: [RedactedContextSample] = (level == .rulesAndRedactedSamples) ? samples : []
+        let exportedAttention: RedactedAttentionSummary? = (level == .off) ? nil : attentionSummary
         let payload = ExperienceTelemetryExport(
             schemaVersion: 1,
             appVersion: appVersion,
@@ -1215,7 +1300,8 @@ actor ExperienceTelemetryStore {
             level: level,
             stats: stats,
             rules: rules,
-            samples: exportedSamples
+            samples: exportedSamples,
+            attentionSummary: exportedAttention
         )
         return try SecureJSONStorage.encode(payload)
     }
@@ -1261,7 +1347,7 @@ actor ExperienceTelemetryStore {
 
 // MARK: - 0o600 原子 JSON 持久化工具
 
-private enum SecureJSONStorage {
+enum SecureJSONStorage {
     enum StorageError: Error {
         case symlinkRejected
         case ioFailed
@@ -1713,6 +1799,90 @@ extension ThreadMemoryStore {
               cleared.samples.isEmpty,
               cleared.stats.localRuleHits == 0,
               await telemetry.statsSummary().contains("已关闭") else {
+            return false
+        }
+
+        // 7. V2.3 抽样偏差修复校验：semanticPolish 不虚增 distinctEpisodes，durationHeartbeat 不虚增进入次数，旧 V2.2 JSON 无损解码
+        let biasStoreURL = tempDir.appendingPathComponent("bias-memory.json")
+        let biasStore = ThreadMemoryStore(storageURL: biasStoreURL)
+        await biasStore.upsertMainline(
+            shortTitle: "噪音标签页",
+            summary: "频繁切页润色",
+            app: "Chrome",
+            keywords: ["标签"],
+            focusSecondsDelta: 60,
+            confidence: 0.8,
+            updateKind: .episodeStart,
+            now: baseNow
+        )
+        for _ in 0..<20 {
+            await biasStore.upsertMainline(
+                shortTitle: "噪音标签页",
+                summary: "大模型重复润色",
+                app: "Chrome",
+                keywords: ["标签"],
+                focusSecondsDelta: 0,
+                confidence: 0.8,
+                updateKind: .semanticPolish,
+                now: baseNow
+            )
+        }
+        await biasStore.upsertMainline(
+            shortTitle: "核心架构开发",
+            summary: "安静专注编码",
+            app: "Xcode",
+            keywords: ["架构"],
+            focusSecondsDelta: 0,
+            confidence: 0.8,
+            updateKind: .episodeStart,
+            now: baseNow
+        )
+        for _ in 0..<120 {
+            await biasStore.upsertMainline(
+                shortTitle: "核心架构开发",
+                summary: "",
+                app: "Xcode",
+                keywords: [],
+                focusSecondsDelta: 30,
+                confidence: 0.8,
+                updateKind: .durationHeartbeat,
+                now: baseNow
+            )
+        }
+        let biasSnap = await biasStore.snapshot()
+        guard let noiseMem = biasSnap.mainlines.first(where: { $0.shortTitle == "噪音标签页" }),
+              let coreMem = biasSnap.mainlines.first(where: { $0.shortTitle == "核心架构开发" }),
+              noiseMem.distinctEpisodes == 1,
+              noiseMem.sessionHits == 1,
+              noiseMem.semanticUpdates == 20,
+              coreMem.distinctEpisodes == 1,
+              coreMem.semanticUpdates == 0,
+              abs(coreMem.totalFocusSeconds - 3600) < 0.01 else {
+            return false
+        }
+        let rankedBias = await biasStore.promptMemories(limit: 2, now: baseNow)
+        guard rankedBias.first?.shortTitle == "核心架构开发" else {
+            return false
+        }
+
+        // 旧 V2.2 JSON（缺少 distinctEpisodes 与 semanticUpdates）无损解码
+        let legacyJSON = Data("""
+        {
+          "id": "legacy-1",
+          "shortTitle": "旧主线",
+          "summary": "V2.2 遗留格式",
+          "apps": ["Xcode"],
+          "keywords": ["legacy"],
+          "totalFocusSeconds": 1200,
+          "sessionHits": 4,
+          "lastActiveAt": "2026-12-23T08:00:00.000Z",
+          "confidence": 0.82
+        }
+        """.utf8)
+        guard let decodedLegacy = try? SecureJSONStorage.decode(MainlineMemory.self, from: legacyJSON),
+              decodedLegacy.distinctEpisodes == 4,
+              decodedLegacy.semanticUpdates == 0,
+              decodedLegacy.sessionHits == 4 else {
             return false
         }
 

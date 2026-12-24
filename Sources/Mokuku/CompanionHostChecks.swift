@@ -40,6 +40,8 @@ enum CompanionHostChecks {
         try require(presenceValid, "CompanionPresenceHub.check failed")
         let memoryValid = await ThreadMemoryStore.check()
         try require(memoryValid, "ThreadMemoryStore.check failed")
+        let ledgerValid = await AttentionLedger.check()
+        try require(ledgerValid, "AttentionLedger.check failed")
         let engineValid = await ContextEngine.check()
         try require(engineValid, "ContextEngine.check failed")
         let semanticValid = await SemanticWorker.check()
@@ -165,10 +167,17 @@ enum CompanionHostChecks {
         try require(restored.currentCompanionQuip != firstQuip, "Petting companion should advance quip")
         restored.shutdown()
 
-        // 离线内置插件直开核验（远程商店失败时仍可秒启内置插件）
+        // 离线内置插件直开核验（远程商店失败时仍可秒启内置插件，严格隔离临时目录不碰用户真实数据）
         let offlineSuite = "mokuku.offline." + UUID().uuidString
         let offlineDefaults = UserDefaults(suiteName: offlineSuite)!
-        defer { offlineDefaults.removePersistentDomain(forName: offlineSuite) }
+        let offlineStorageDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mokuku-offline-storage-\(UUID().uuidString)", isDirectory: true)
+        MokukuThread.testStorageDirectory = offlineStorageDir
+        defer {
+            MokukuThread.testStorageDirectory = nil
+            offlineDefaults.removePersistentDomain(forName: offlineSuite)
+            try? FileManager.default.removeItem(at: offlineStorageDir)
+        }
         let offlineThread = MokukuThread.registration
         let offlinePosture = ExtensionRegistration(
             id: posture.id, title: posture.title, detail: posture.detail, symbol: posture.symbol, builtIn: true,
@@ -194,7 +203,7 @@ enum CompanionHostChecks {
                 for (page, name, size) in [
                     (CompanionHost.SettingsPage.companion, "mokuku-companion", NSSize(width: 780, height: 640)),
                     (.extensions, "mokuku-extensions", NSSize(width: 780, height: 640)),
-                    (.configuration("thread"), "mokuku-thread", NSSize(width: 780, height: 1220))
+                    (.configuration("thread"), "mokuku-thread", NSSize(width: 780, height: 1420))
                 ] {
                     win.setContentSize(size)
                     offlineHost.settingsPage = page
@@ -312,7 +321,8 @@ enum CompanionHostChecks {
             coveredDisplays: { [] },
             useKeychain: false,
             memoryStorageURL: tempCheckDir.appendingPathComponent("memory.json"),
-            telemetryStorageURL: tempCheckDir.appendingPathComponent("telemetry.json")
+            telemetryStorageURL: tempCheckDir.appendingPathComponent("telemetry.json"),
+            attentionStorageURL: tempCheckDir.appendingPathComponent("attention-ledger.json")
         )
         try require(thread.trafficMode == .off, "Default traffic mode must be .off for zero unsolicited requests")
         try require(thread.telemetryLevel == .off, "Experience telemetry must strictly default to .off")
@@ -410,23 +420,23 @@ enum CompanionHostChecks {
                 await thread.memoryStore.upsertAppRule(rule)
                 // 默认关闭时，体验计划零收集
                 await thread.telemetryStore.recordRuleSuggestion(rule)
-                let offJSON = await thread.telemetryStore.previewJSON(appVersion: "2.2.0")
-                try require(!offJSON.contains("Google Chrome"), "Telemetry .off must not record any rules")
-                // 主动开启 .rulesOnly 后记录脱敏规则
+                let offJSON = await thread.telemetryStore.previewJSON(appVersion: "2.3.0", attentionSummary: await thread.attentionLedger.redactedSummary())
+                try require(!offJSON.contains("Google Chrome") && !offJSON.contains("attentionSummary"), "Telemetry .off must not record any rules or attention summary")
+                // 主动开启 .rulesOnly 后记录脱敏规则 + 纯数值脱敏四维汇总
                 await thread.telemetryStore.setLevel(.rulesOnly)
                 await thread.telemetryStore.recordRuleSuggestion(rule)
-                let onJSON = await thread.telemetryStore.previewJSON(appVersion: "2.2.0")
-                try require(onJSON.contains("Google Chrome") && onJSON.contains("\"level\" : \"rulesOnly\""), "Telemetry .rulesOnly should export redacted rule")
+                let onJSON = await thread.telemetryStore.previewJSON(appVersion: "2.3.0", attentionSummary: await thread.attentionLedger.redactedSummary())
+                try require(onJSON.contains("Google Chrome") && onJSON.contains("\"level\" : \"rulesOnly\"") && onJSON.contains("\"attentionSummary\""), "Telemetry .rulesOnly should export redacted rule and numeric attention summary")
                 let localHit = await thread.memoryStore.applyLocalRule(to: chromeSig)
                 try require(localHit != nil && localHit?.cleanedTitle == "青屿合同原文.pdf", "Learned Chrome rule should clean suffix locally")
             }
         }
-        // 为设置截图填充直观演示记忆与省流规则（仅限独立临时测试目录）
+        // 为设置截图填充直观演示记忆、省流规则与四轨正交注意力反差样本（仅限独立临时测试目录）
         await thread.memoryStore.upsertMainline(
-            shortTitle: "墨咕 V2.2",
-            summary: "打通眼睛与脑子共鸣、飞书深度优化与长期记忆",
+            shortTitle: "墨咕 V2.3",
+            summary: "四轨正交注意力观测与高风险锚点防沉海护航",
             app: "Xcode",
-            keywords: ["Mokuku", "Thread", "飞书"],
+            keywords: ["Mokuku", "Thread", "AttentionLedger"],
             focusSecondsDelta: 2400,
             confidence: 0.92
         )
@@ -441,8 +451,32 @@ enum CompanionHostChecks {
             confidence: 0.94,
             learnedCount: 5
         ))
+        let demoDay = Date()
+        for i in 0..<20 {
+            await thread.attentionLedger.recordActiveDuration(key: "docs", displayLabel: "查阅技术资料", appName: "Chrome", secondsDelta: 120, isNewEpisode: true, date: demoDay)
+            await thread.attentionLedger.recordActiveDuration(key: "docs", displayLabel: "查阅技术资料", appName: "Chrome", secondsDelta: 60, isNewEpisode: false, date: demoDay)
+            _ = i
+        }
+        for i in 0..<30 {
+            await thread.attentionLedger.recordActiveDuration(key: "feishu-chat", displayLabel: "回复飞书消息", appName: "飞书", secondsDelta: 120, isNewEpisode: true, date: demoDay)
+            await thread.attentionLedger.recordInterruptionEvent(sourceKey: "feishu-chat", displayLabel: "飞书·消息", kind: .quickChat, at: Double(i * 100), date: demoDay)
+        }
+        for i in 0..<2 {
+            await thread.attentionLedger.recordActiveDuration(key: "meeting", displayLabel: "参加会议", appName: "飞书会议", secondsDelta: 120, isNewEpisode: true, date: demoDay)
+            for _ in 0..<29 {
+                await thread.attentionLedger.recordActiveDuration(key: "meeting", displayLabel: "参加会议", appName: "飞书会议", secondsDelta: 120, isNewEpisode: false, date: demoDay)
+            }
+            await thread.attentionLedger.recordInterruptionEvent(sourceKey: "meeting", displayLabel: "飞书·会议", kind: .incomingCall, at: Double(10_000 + i * 4000), date: demoDay)
+        }
+        let noticeKey = AttentionLedger.taskKey(title: "上线公告", app: "飞书")
+        await thread.attentionLedger.recordTaskInterrupted(taskID: 301, taskKey: noticeKey, displayLabel: "上线公告", appName: "飞书", bySourceKey: "call", sourceLabel: "飞书·会议", kind: .incomingCall, focusedSecondsBefore: 600, at: 500, date: demoDay)
+        await thread.attentionLedger.recordTaskResumed(taskID: 301, at: 1460, date: demoDay)
+        await thread.attentionLedger.recordTaskInterrupted(taskID: 302, taskKey: noticeKey, displayLabel: "上线公告", appName: "飞书", bySourceKey: "call", sourceLabel: "飞书·会议", kind: .incomingCall, focusedSecondsBefore: 600, at: 2000, date: demoDay)
+        await thread.attentionLedger.recordTaskAbandoned(taskID: 302, date: demoDay)
+        await thread.attentionLedger.recordTaskInterrupted(taskID: 303, taskKey: noticeKey, displayLabel: "上线公告", appName: "飞书", bySourceKey: "chat", sourceLabel: "飞书·消息", kind: .quickChat, focusedSecondsBefore: 180, at: 3000, date: demoDay)
+        await thread.attentionLedger.recordTaskAbandoned(taskID: 303, date: demoDay)
         thread.refreshMemoryAndTelemetryUI()
-        try await Task.sleep(for: .milliseconds(80))
+        try await Task.sleep(for: .milliseconds(100))
         // 核验用户纠偏（刚才判断错了 → 刚才那件已经做完了）
         let corrEngine = ContextEngine(selfPID: -1, selfBundleID: "test.self")
         _ = await corrEngine.observeSignal(ContextSignal(timestamp: 0, pid: 201, appName: "飞书", windowTitle: "上线公告", trigger: .activation))

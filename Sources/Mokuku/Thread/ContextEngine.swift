@@ -162,6 +162,13 @@ struct FocusMetrics: Equatable, Sendable {
     let rapidSwitchCount2Min: Int
 }
 
+struct EvictedTaskInfo: Equatable, Sendable {
+    let id: Int
+    let title: String
+    let sourceApp: String
+    let wasInterrupted: Bool
+}
+
 /// 单一真相源上下文状态机：负责过滤自身窗口、稳定确认切换、跨应用同任务归并、
 /// 维护被打断栈与恢复失败状态，并接受异步语义裁决与用户纠偏，保证 UI 与窗口回跳共享一致快照。
 actor ContextEngine {
@@ -202,6 +209,8 @@ actor ContextEngine {
     private var switchTimestamps: [Double] = []
     private var lastInterruptionKind: InterruptionKind = .none
     private var lastSceneTag: String = ""
+    private var evictedInterruptedTasks: [EvictedTaskInfo] = []
+    private var protectedAnchorTaskIDs: Set<Int> = []
 
     init(
         selfPID: pid_t = ProcessInfo.processInfo.processIdentifier,
@@ -325,6 +334,23 @@ actor ContextEngine {
             continuousSeconds: continuous,
             rapidSwitchCount2Min: switchTimestamps.count
         )
+    }
+
+    func drainEvictedInterruptedTasks() -> [EvictedTaskInfo] {
+        guard !evictedInterruptedTasks.isEmpty else { return [] }
+        let out = evictedInterruptedTasks
+        evictedInterruptedTasks.removeAll()
+        return out
+    }
+
+    func setAnchorProtected(_ protected: Bool, taskID: Int) {
+        if protected {
+            if history.contains(where: { $0.id == taskID }) {
+                protectedAnchorTaskIDs.insert(taskID)
+            }
+        } else {
+            protectedAnchorTaskIDs.remove(taskID)
+        }
     }
 
     func applySemanticJudgment(_ judgment: SemanticJudgment) -> ContextSnapshot {
@@ -458,6 +484,7 @@ actor ContextEngine {
             }
             history.removeAll { $0.id == pastEntry.id }
             interrupted.removeAll { $0 == pastEntry.id }
+            protectedAnchorTaskIDs.remove(pastEntry.id)
             if candidateTask?.id == pastEntry.id {
                 candidateTask = nil
             }
@@ -472,12 +499,14 @@ actor ContextEngine {
             let pastEntry = resolvePrimaryReturnEntry()
             let removedCurrent = history.removeFirst()
             interrupted.removeAll { $0 == removedCurrent.id }
+            protectedAnchorTaskIDs.remove(removedCurrent.id)
             userCorrectedTaskIDs.insert(removedCurrent.id)
 
             if let pastEntry,
                let pastIndex = history.firstIndex(where: { $0.id == pastEntry.id }) {
                 var restored = history.remove(at: pastIndex)
                 interrupted.removeAll { $0 == restored.id }
+                protectedAnchorTaskIDs.remove(restored.id)
                 restored.failure = nil
                 restored.canFallbackToApp = false
                 restored.detail = backgroundDetail(for: restored)
@@ -503,6 +532,7 @@ actor ContextEngine {
         candidateTask = nil
         pending = history[index].last
         pendingSince = time
+        protectedAnchorTaskIDs.remove(id)
 
         if index == 0 {
             history[0].isResumed = true
@@ -566,6 +596,7 @@ actor ContextEngine {
         let hadCandidate = candidateTask?.id == id
         history.removeAll { $0.id == id }
         interrupted.removeAll { $0 == id }
+        protectedAnchorTaskIDs.remove(id)
         if hadCandidate { candidateTask = nil }
         if hadHistory || hadInterrupted || hadCandidate {
             revision += 1
@@ -584,6 +615,8 @@ actor ContextEngine {
         switchTimestamps.removeAll()
         lastInterruptionKind = .none
         lastSceneTag = ""
+        evictedInterruptedTasks.removeAll()
+        protectedAnchorTaskIDs.removeAll()
         pending = nil
         pendingSince = 0
         candidateTask = nil
@@ -715,6 +748,7 @@ actor ContextEngine {
         let justInterrupted: Bool
         if let index = matchedIndex {
             var entry = history.remove(at: index)
+            protectedAnchorTaskIDs.remove(entry.id)
             if let stackIndex = interrupted.firstIndex(of: entry.id) {
                 interrupted.removeSubrange(stackIndex...)
                 justInterrupted = false
@@ -752,7 +786,17 @@ actor ContextEngine {
             history.insert(entry, at: 0)
             if history.count > Self.maxHistory {
                 let evicted = history.removeLast()
+                let wasInterrupted = interrupted.contains(evicted.id)
+                if wasInterrupted {
+                    evictedInterruptedTasks.append(EvictedTaskInfo(
+                        id: evicted.id,
+                        title: evicted.title,
+                        sourceApp: evicted.last.source,
+                        wasInterrupted: true
+                    ))
+                }
                 interrupted.removeAll { $0 == evicted.id }
+                protectedAnchorTaskIDs.remove(evicted.id)
             }
             justInterrupted = true
         }
@@ -859,9 +903,16 @@ actor ContextEngine {
 
     private func resolvePrimaryReturnEntry() -> Entry? {
         guard let currentID = history.first?.id else { return nil }
-        if let topID = interrupted.last(where: { id in
+        let liveInterrupted = interrupted.filter { id in
             id != currentID && history.contains(where: { $0.id == id })
-        }), let found = history.first(where: { $0.id == topID }) {
+        }
+        // 高风险锚点防沉海护航：若最近 3 个被打断位置内有受保护锚点，优先守住它，不被 1–2 个临时杂窗冲掉。
+        if let protectedID = liveInterrupted.suffix(3).last(where: { protectedAnchorTaskIDs.contains($0) }),
+           let protectedEntry = history.first(where: { $0.id == protectedID }) {
+            return protectedEntry
+        }
+        if let topID = liveInterrupted.last,
+           let found = history.first(where: { $0.id == topID }) {
             return found
         } else if history.count > 1 {
             return history[1]
@@ -1451,6 +1502,38 @@ actor ContextEngine {
         guard metrics.taskID == cleanedByRule.current?.id,
               abs(metrics.continuousSeconds - 30.0) < 0.1,
               metrics.rapidSwitchCount2Min == 2 else { return false }
+
+        // 10. V2.3 高风险锚点防沉海护航 + 淘汰任务暴露
+        let v23Engine = ContextEngine(selfPID: ownPID, selfBundleID: ownBundle)
+        let anchorSnap = await v23Engine.observeSignal(ContextSignal(
+            timestamp: 0, pid: 9001, bundleID: "com.apple.dt.Xcode", appName: "Xcode",
+            windowTitle: "CoreArchitecture.swift", trigger: .activation
+        ))
+        guard let anchorID = anchorSnap.current?.id else { return false }
+        await v23Engine.setAnchorProtected(true, taskID: anchorID)
+
+        // 连续切入 2 个临时杂窗后，受保护锚点仍稳居 primaryReturn
+        _ = await v23Engine.observeSignal(ContextSignal(timestamp: 5, pid: 9002, bundleID: "com.apple.Safari", appName: "Safari", windowTitle: "杂窗一号", trigger: .activation))
+        _ = await v23Engine.observeSignal(ContextSignal(timestamp: 8, pid: 9002, bundleID: "com.apple.Safari", appName: "Safari", windowTitle: "杂窗一号", trigger: .heartbeat))
+        _ = await v23Engine.observeSignal(ContextSignal(timestamp: 12, pid: 9003, bundleID: "com.apple.Preview", appName: "Preview", windowTitle: "杂窗二号", trigger: .activation))
+        let stillProtected = await v23Engine.observeSignal(ContextSignal(timestamp: 15, pid: 9003, bundleID: "com.apple.Preview", appName: "Preview", windowTitle: "杂窗二号", trigger: .heartbeat))
+        guard stillProtected.primaryReturn?.id == anchorID else { return false }
+
+        // 回归原主线后自动解除保护
+        let resumedAnchor = await v23Engine.markResumed(anchorID, at: 20)
+        guard resumedAnchor.current?.id == anchorID else { return false }
+        // 连续压入 14 个新任务触发 maxHistory(12) 淘汰，校验 drainEvictedInterruptedTasks
+        for idx in 1...14 {
+            let t = Double(30 + idx * 10)
+            _ = await v23Engine.observeSignal(ContextSignal(timestamp: t, pid: 9100 + pid_t(idx), bundleID: "com.test.t\(idx)", appName: "App\(idx)", windowTitle: "Task\(idx)", trigger: .activation))
+            _ = await v23Engine.observeSignal(ContextSignal(timestamp: t + 3, pid: 9100 + pid_t(idx), bundleID: "com.test.t\(idx)", appName: "App\(idx)", windowTitle: "Task\(idx)", trigger: .heartbeat))
+        }
+        let evicted = await v23Engine.drainEvictedInterruptedTasks()
+        guard !evicted.isEmpty,
+              evicted.allSatisfy({ $0.wasInterrupted }),
+              await v23Engine.drainEvictedInterruptedTasks().isEmpty else {
+            return false
+        }
 
         return true
     }

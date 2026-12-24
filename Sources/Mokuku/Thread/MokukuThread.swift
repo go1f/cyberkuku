@@ -11,6 +11,8 @@ import UniformTypeIdentifiers
 /// - 严格默认关闭的「用户体验计划」：仅在用户主动开启后收集强脱敏规则/结构样本，支持实时预览、本地导出 JSON 与一键清空。
 @MainActor
 final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
+    static var testStorageDirectory: URL?
+
     static var registration: ExtensionRegistration {
         ExtensionRegistration(
             id: "thread",
@@ -19,11 +21,15 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
             symbol: "sparkles",
             builtIn: true
         ) { context in
+            let testDir = MokukuThread.testStorageDirectory
             let thread = MokukuThread(
                 companion: context.companion,
                 bubbles: context.bubbles,
                 presence: context.presence,
-                openSettings: context.openSettings
+                openSettings: context.openSettings,
+                memoryStorageURL: testDir?.appendingPathComponent("thread-memory.json"),
+                telemetryStorageURL: testDir?.appendingPathComponent("experience-telemetry.json"),
+                attentionStorageURL: testDir?.appendingPathComponent("attention-ledger.json")
             )
             thread.start()
             return ActiveExtension(
@@ -38,6 +44,7 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
     let presence: CompanionPresenceHub
     let memoryStore: ThreadMemoryStore
     let telemetryStore: ExperienceTelemetryStore
+    let attentionLedger: AttentionLedger
 
     private weak var companion: CompanionStage?
     private let bubbles: BubbleOutput?
@@ -68,6 +75,8 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
     private var lastPastTaskID: Int?
     private var pastWaitingSince: Double = 0
     private var lastTaskStartedAt: Double = 0
+    private var lastFocusFlushAt: Double = 0
+    private var lastWasSeated: Bool = true
     private var lastPublishedBubbleText: String?
     private var lastSignal: ContextSignal?
     private var lastEnrichment: SignalEnrichment?
@@ -162,6 +171,7 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
     // MARK: - V2.2 长期记忆、省流规则与严格 Opt-In 用户体验计划（全 @Published，零 @State）
 
     @Published private(set) var memorySnapshot: ThreadMemorySnapshot = .empty
+    @Published private(set) var fourLensSummary: FourLensSummary = .empty
     @Published private(set) var activeResonanceAside: String? = nil
     @Published var telemetryLevel: ExperienceTelemetryLevel {
         didSet {
@@ -199,13 +209,15 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         coveredDisplays: @escaping @MainActor () -> Set<CGDirectDisplayID> = { PetFullscreenMonitor.coveredDisplays() },
         useKeychain: Bool = true,
         memoryStorageURL: URL? = nil,
-        telemetryStorageURL: URL? = nil
+        telemetryStorageURL: URL? = nil,
+        attentionStorageURL: URL? = nil
     ) {
         self.companion = companion
         self.bubbles = bubbles
         self.presence = presence ?? CompanionPresenceHub(defaults: defaults)
         self.memoryStore = ThreadMemoryStore(storageURL: memoryStorageURL)
         self.telemetryStore = ExperienceTelemetryStore(storageURL: telemetryStorageURL)
+        self.attentionLedger = AttentionLedger(storageURL: attentionStorageURL)
         self.defaults = defaults
         self.openSettingsAction = openSettings
         self.displayCoverage = coveredDisplays
@@ -227,13 +239,15 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         statusSubmenu.delegate = self
         refreshStoredKeyFlag()
         let initialTelemetry = self.telemetryLevel
-        Task { [weak self, memoryStore, telemetryStore] in
+        Task { [weak self, memoryStore, telemetryStore, attentionLedger] in
             await telemetryStore.setLevel(initialTelemetry)
             let memSnap = await memoryStore.snapshot()
             let telSummary = await telemetryStore.statsSummary()
+            let lens = await attentionLedger.todaySummary()
             guard let self else { return }
             self.memorySnapshot = memSnap
             self.telemetrySummary = telSummary
+            self.fourLensSummary = lens
         }
     }
 
@@ -278,6 +292,7 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
 
     func stop() {
         guard started else { return }
+        flushActiveFocusDuration(upTo: ProcessInfo.processInfo.systemUptime, force: true)
         started = false
         diagnostics.stop()
         removeObservers()
@@ -295,6 +310,9 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         demoStart = nil
         lastCurrentTaskID = nil
         lastPastTaskID = nil
+        lastTaskStartedAt = 0
+        lastFocusFlushAt = 0
+        lastWasSeated = true
         lastSignal = nil
         lastEnrichment = nil
         lastLocalRuleMatched = false
@@ -367,17 +385,22 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
     }
 
     func clear() {
+        flushActiveFocusDuration(upTo: ProcessInfo.processInfo.systemUptime, force: true)
         revision &+= 1
         cancelCadenceTasks()
         lastCurrentTaskID = nil
         lastPastTaskID = nil
+        lastTaskStartedAt = 0
+        lastFocusFlushAt = 0
         lastSignal = nil
         withdrawPastBubble()
-        Task { [weak self, engine, semantic] in
+        Task { [weak self, engine, semantic, attentionLedger] in
             await semantic.cancelPending()
             let empty = await engine.reset()
+            let lens = await attentionLedger.todaySummary()
             guard let self, !self.demo else { return }
             self.snapshot = empty
+            self.fourLensSummary = lens
             self.enterFoldedPhase(animated: false, now: ProcessInfo.processInfo.systemUptime)
             self.rebuildStatusSubmenu()
         }
@@ -388,13 +411,19 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
     func correctContext(_ correction: UserCorrection) {
         guard started, !demo else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        Task { [weak self, engine, semantic, telemetryStore] in
+        let completedTaskID = (correction == .pastCompleted) ? snapshot.primaryReturn?.id : nil
+        Task { [weak self, engine, semantic, telemetryStore, attentionLedger] in
             await semantic.cancelPending()
             let updated = await engine.applyUserCorrection(correction, at: now)
+            if let completedTaskID {
+                await attentionLedger.recordTaskCompleted(taskID: completedTaskID)
+            }
             await telemetryStore.recordStats(localRuleHits: 0, userCorrections: 1)
             let summary = await telemetryStore.statsSummary()
+            let lens = await attentionLedger.todaySummary()
             guard let self, self.started, !self.demo else { return }
             self.telemetrySummary = summary
+            self.fourLensSummary = lens
             self.snapshot = updated
             self.lastCurrentTaskID = updated.current?.id
             self.trackPastTimestamp(updated, now: now)
@@ -452,12 +481,23 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
     // MARK: - V2.2 长期记忆与用户体验计划控制动作
 
     func refreshMemoryAndTelemetryUI() {
-        Task { [weak self, memoryStore, telemetryStore] in
+        Task { [weak self, memoryStore, telemetryStore, attentionLedger] in
             let memSnap = await memoryStore.snapshot()
             let telSummary = await telemetryStore.statsSummary()
+            let lens = await attentionLedger.todaySummary()
             guard let self else { return }
             self.memorySnapshot = memSnap
             self.telemetrySummary = telSummary
+            self.fourLensSummary = lens
+        }
+    }
+
+    func clearAttentionLedger() {
+        Task { [weak self, attentionLedger] in
+            await attentionLedger.clearAll()
+            let lens = await attentionLedger.todaySummary()
+            guard let self else { return }
+            self.fourLensSummary = lens
         }
     }
 
@@ -498,9 +538,10 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
     }
 
     func openTelemetryPreview() {
-        let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.2.0"
-        Task { [weak self, telemetryStore] in
-            let json = await telemetryStore.previewJSON(appVersion: appVersion)
+        let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.3.0"
+        Task { [weak self, telemetryStore, attentionLedger] in
+            let redactedLens = await attentionLedger.redactedSummary()
+            let json = await telemetryStore.previewJSON(appVersion: appVersion, attentionSummary: redactedLens)
             guard let self else { return }
             self.telemetryPreviewText = json
             self.showTelemetryPreview = true
@@ -508,9 +549,10 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
     }
 
     func exportTelemetryPackage() {
-        let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.2.0"
-        Task { [weak self, telemetryStore] in
-            guard let data = try? await telemetryStore.exportData(appVersion: appVersion) else {
+        let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.3.0"
+        Task { [weak self, telemetryStore, attentionLedger] in
+            let redactedLens = await attentionLedger.redactedSummary()
+            guard let data = try? await telemetryStore.exportData(appVersion: appVersion, attentionSummary: redactedLens) else {
                 self?.telemetryExportStatus = "生成脱敏包失败"
                 return
             }
@@ -652,7 +694,7 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
                     guard let judgment else { return }
                     let before = owner.snapshot
                     let after = await owner.engine.applySemanticJudgment(judgment)
-                    // 沉淀主线长期记忆与分应用省流规则（绝不影响 UI 响应速度）
+                    // 沉淀主线长期记忆与分应用省流规则（语义润色绝不虚增 distinctEpisodes，也不影响 UI 响应速度）
                     if let currentTask = after.current {
                         let memTitle = judgment.shortTitle ?? currentTask.displayTitle
                         let summary = judgment.mainlineSummary ?? (judgment.reason.isEmpty ? "" : judgment.reason)
@@ -663,7 +705,8 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
                                 app: currentTask.sourceApp,
                                 keywords: judgment.mainlineKeywords,
                                 focusSecondsDelta: 0,
-                                confidence: owner.trafficMode == .unlimited ? 0.85 : 0.72
+                                confidence: owner.trafficMode == .unlimited ? 0.85 : 0.72,
+                                updateKind: .semanticPolish
                             )
                         }
                     }
@@ -758,6 +801,8 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
 
         if idle >= 120 {
             if !idleHidden {
+                flushActiveFocusDuration(upTo: now, force: true)
+                lastFocusFlushAt = 0
                 idleHidden = true
                 cancelCadenceTasks()
                 hideOrbitAndReleaseCat(animated: false)
@@ -765,13 +810,38 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
             }
             _ = await engine.observe(nil, pid: nil, bundleID: nil, at: now)
             if idle >= 600 && snapshot.current != nil {
+                await attentionLedger.finalizeAllPendingAsAbandoned()
                 clear()
             }
             return
         } else if idleHidden {
             idleHidden = false
+            if snapshot.current != nil && presence.isSeated {
+                lastFocusFlushAt = now
+            }
             if phase == .folded {
                 syncFoldedPastBubble(now: now)
+            }
+        }
+
+        // 感知离座/回座边界：离座停表（并补结尾账），回座重新开表，绝不把离座时长算进活跃时间
+        let seatedNow = presence.isSeated
+        if lastWasSeated && !seatedNow {
+            flushActiveFocusDuration(upTo: now, force: true)
+            lastFocusFlushAt = 0
+        } else if !lastWasSeated && seatedNow, snapshot.current != nil {
+            lastFocusFlushAt = now
+        }
+        lastWasSeated = seatedNow
+
+        // 每 30 秒滚存一次真实活跃时长，并清理超 45 分钟仍未回归的挂起打断
+        if seatedNow && snapshot.current != nil && lastFocusFlushAt > 0 && (now - lastFocusFlushAt) >= 30.0 {
+            flushActiveFocusDuration(upTo: now, force: false)
+            Task { [weak self, attentionLedger] in
+                await attentionLedger.sweepExpiredPending(at: now)
+                let lens = await attentionLedger.todaySummary()
+                guard let self else { return }
+                self.fourLensSummary = lens
             }
         }
 
@@ -877,7 +947,7 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
 
         lastSignalAt = signal.timestamp
         let generation = revision
-        Task { [weak self, engine, memoryStore, telemetryStore] in
+        Task { [weak self, engine, memoryStore, telemetryStore, attentionLedger] in
             let appliedRule = await memoryStore.applyLocalRule(to: signal)
             if appliedRule != nil {
                 await telemetryStore.recordStats(localRuleHits: 1, userCorrections: 0)
@@ -891,10 +961,21 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
                 webHostHint: signal.webHostHint,
                 clues: signal.clues
             )
+            // 轨 2（事件频次）：无论是否被星轨作为微打断静默跳过，都按 15s 上升沿防抖记入打断账本！
+            if enrichment.interruptionKind != .none {
+                let sourceLabel = enrichment.sceneTag.isEmpty ? enrichment.interruptionKind.label : enrichment.sceneTag
+                let sourceKey = "\(enrichment.interruptionKind.rawValue)|\(sourceLabel)"
+                await attentionLedger.recordInterruptionEvent(
+                    sourceKey: sourceKey,
+                    displayLabel: sourceLabel,
+                    kind: enrichment.interruptionKind,
+                    at: signal.timestamp
+                )
+            }
             let updated = await engine.observeSignal(signal, localRule: appliedRule)
             let metrics = await engine.focusMetrics(at: signal.timestamp)
             guard let self, self.started, !self.demo, self.revision == generation else { return }
-            if appliedRule != nil {
+            if appliedRule != nil || enrichment.interruptionKind != .none {
                 self.refreshMemoryAndTelemetryUI()
             }
             self.applyLiveSnapshot(
@@ -908,7 +989,51 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         }
     }
 
-    /// 情绪渐进调度（EST 粗断点 × 注意力残留 × 正向愉悦闭环）：
+    /// 30 秒增量 / 切窗 / 离座 / 空闲 / 退出前的统一活跃时长结账入口（绝不虚增 distinctEpisodes）。
+    private func flushActiveFocusDuration(upTo now: Double, force: Bool) {
+        guard started, !demo, !idleHidden, presence.isSeated,
+              let current = snapshot.current,
+              lastFocusFlushAt > 0 else {
+            return
+        }
+        let delta = min(120.0, max(0, now - lastFocusFlushAt))
+        let minThreshold = force ? 5.0 : 25.0
+        guard delta >= minThreshold else { return }
+        lastFocusFlushAt = now
+
+        let taskKey = AttentionLedger.taskKey(title: current.displayTitle, app: current.sourceApp)
+        let scene = lastEnrichment?.sceneTag ?? snapshot.lastSceneTag
+        let memTitle = current.displayTitle
+        let memApp = current.sourceApp
+        let validMemoryTitle = memTitle.count >= 2 && memTitle != memApp
+
+        Task { [weak self, attentionLedger, memoryStore] in
+            await attentionLedger.recordActiveDuration(
+                key: taskKey,
+                displayLabel: memTitle,
+                appName: memApp,
+                sceneTag: scene,
+                secondsDelta: delta,
+                isNewEpisode: false
+            )
+            if validMemoryTitle {
+                await memoryStore.upsertMainline(
+                    shortTitle: memTitle,
+                    summary: "",
+                    app: memApp,
+                    keywords: [],
+                    focusSecondsDelta: delta,
+                    confidence: 0.65,
+                    updateKind: .durationHeartbeat
+                )
+            }
+            let lens = await attentionLedger.todaySummary()
+            guard let self else { return }
+            self.fourLensSummary = lens
+        }
+    }
+
+    /// 情绪渐进调度（EST 粗断点 × 注意力残留 × 四轨正交观测 × 正向愉悦闭环）：
     /// 绝不在切窗第 0 秒突脸！按打断类型动态调节沉淀缓冲，回归主线时更快递回线头并给予「接返啦」正向反馈；
     /// 同步将细粒度线索与记忆送给异步模型大脑，在「不限量 · 深度记忆」模式下高强度提炼用户忙碌主线与分应用省流规则。
     private func applyLiveSnapshot(
@@ -924,25 +1049,101 @@ final class MokukuThread: NSObject, ObservableObject, NSMenuDelegate {
         let structuralChanged = updated.structuralRevision != oldSnapshot.structuralRevision
         let meaningfulChange = updated != oldSnapshot
 
-        // 记录上一件主线的实际专注时长增量到长期记忆（即便离线模式也逐步懂你）
-        if currentChanged, let prev = oldSnapshot.current, lastTaskStartedAt > 0 {
-            let delta = max(0, now - lastTaskStartedAt)
-            if delta >= 25, prev.displayTitle.count >= 2, prev.displayTitle != prev.sourceApp {
-                Task { [weak self, memoryStore] in
-                    await memoryStore.upsertMainline(
-                        shortTitle: prev.displayTitle,
-                        summary: "",
-                        app: prev.sourceApp,
-                        keywords: [],
-                        focusSecondsDelta: delta,
-                        confidence: 0.65
-                    )
-                    self?.refreshMemoryAndTelemetryUI()
-                }
-            }
+        // 切窗前先用统一增量入口结清上一件主线的尾账时长
+        if currentChanged, oldSnapshot.current != nil {
+            flushActiveFocusDuration(upTo: now, force: true)
         }
+        let focusedBeforeSwitch = lastTaskStartedAt > 0 ? max(0, now - lastTaskStartedAt) : 0
+
         if currentChanged || (lastTaskStartedAt == 0 && updated.current != nil) {
             lastTaskStartedAt = updated.current == nil ? 0 : now
+            lastFocusFlushAt = (updated.current != nil && !idleHidden && presence.isSeated) ? now : 0
+        }
+
+        // 轨 1/3/4 事件上报 + 高风险锚点防沉海保护反哺
+        if currentChanged, let newTask = updated.current {
+            let newKey = AttentionLedger.taskKey(title: newTask.displayTitle, app: newTask.sourceApp)
+            let newScene = enrichment?.sceneTag ?? updated.lastSceneTag
+            let prevTask = oldSnapshot.current
+            let returning = newTask.isResumed
+            let interruptedKind = enrichment?.interruptionKind ?? updated.lastInterruptionKind
+            let interruptedLabel = newScene.isEmpty ? (interruptedKind == .none ? (newTask.sourceApp.isEmpty ? "切换任务" : newTask.sourceApp) : interruptedKind.label) : newScene
+            let interruptedSourceKey = "\(interruptedKind.rawValue)|\(interruptedLabel)"
+            let validMemoryTitle = newTask.displayTitle.count >= 2 && newTask.displayTitle != newTask.sourceApp
+
+            Task { [weak self, attentionLedger, memoryStore, engine] in
+                await attentionLedger.recordActiveDuration(
+                    key: newKey,
+                    displayLabel: newTask.displayTitle,
+                    appName: newTask.sourceApp,
+                    sceneTag: newScene,
+                    secondsDelta: 0,
+                    isNewEpisode: true
+                )
+                if validMemoryTitle {
+                    await memoryStore.upsertMainline(
+                        shortTitle: newTask.displayTitle,
+                        summary: "",
+                        app: newTask.sourceApp,
+                        keywords: [],
+                        focusSecondsDelta: 0,
+                        confidence: 0.65,
+                        updateKind: .episodeStart
+                    )
+                }
+                if returning {
+                    await attentionLedger.recordTaskResumed(taskID: newTask.id, at: now)
+                }
+                if updated.justInterrupted, let oldTask = prevTask {
+                    let oldKey = AttentionLedger.taskKey(title: oldTask.displayTitle, app: oldTask.sourceApp)
+                    await attentionLedger.recordTaskInterrupted(
+                        taskID: oldTask.id,
+                        taskKey: oldKey,
+                        displayLabel: oldTask.displayTitle,
+                        appName: oldTask.sourceApp,
+                        bySourceKey: interruptedSourceKey,
+                        sourceLabel: interruptedLabel,
+                        kind: interruptedKind,
+                        focusedSecondsBefore: focusedBeforeSwitch,
+                        at: now
+                    )
+                    let shouldProtect = await attentionLedger.shouldProtectAnchor(
+                        taskTitle: oldTask.displayTitle,
+                        taskApp: oldTask.sourceApp,
+                        interruptionSourceKey: interruptedSourceKey
+                    )
+                    if shouldProtect {
+                        await engine.setAnchorProtected(true, taskID: oldTask.id)
+                    }
+                }
+                let evicted = await engine.drainEvictedInterruptedTasks()
+                for item in evicted {
+                    await attentionLedger.recordTaskAbandoned(
+                        taskID: item.id,
+                        fallbackTitle: item.title,
+                        fallbackApp: item.sourceApp
+                    )
+                }
+                let lens = await attentionLedger.todaySummary()
+                guard let self else { return }
+                self.fourLensSummary = lens
+                self.refreshMemoryAndTelemetryUI()
+            }
+        } else if structuralChanged {
+            Task { [weak self, engine, attentionLedger] in
+                let evicted = await engine.drainEvictedInterruptedTasks()
+                guard !evicted.isEmpty else { return }
+                for item in evicted {
+                    await attentionLedger.recordTaskAbandoned(
+                        taskID: item.id,
+                        fallbackTitle: item.title,
+                        fallbackApp: item.sourceApp
+                    )
+                }
+                let lens = await attentionLedger.todaySummary()
+                guard let self else { return }
+                self.fourLensSummary = lens
+            }
         }
 
         snapshot = updated
@@ -1467,6 +1668,48 @@ struct ThreadSettings: View {
             }
 
             PresenceResonanceSection(presence: thread.presence)
+
+            Section("今日注意力四问") {
+                LabeledContent {
+                    Text(thread.fourLensSummary.durationLine)
+                        .foregroundStyle(thread.fourLensSummary.hasData ? Color.primary : Color.secondary)
+                        .multilineTextAlignment(.trailing)
+                } label: {
+                    Label("时间大头", systemImage: "clock")
+                }
+                LabeledContent {
+                    Text(thread.fourLensSummary.interruptionLine)
+                        .foregroundStyle(thread.fourLensSummary.hasData ? Color.primary : Color.secondary)
+                        .multilineTextAlignment(.trailing)
+                } label: {
+                    Label("最频打断", systemImage: "bolt")
+                }
+                LabeledContent {
+                    Text(thread.fourLensSummary.recoveryCostLine)
+                        .foregroundStyle(thread.fourLensSummary.hasData ? Color.primary : Color.secondary)
+                        .multilineTextAlignment(.trailing)
+                } label: {
+                    Label("最难接回", systemImage: "arrow.uturn.backward")
+                }
+                LabeledContent {
+                    Text(thread.fourLensSummary.forgottenRiskLine)
+                        .foregroundStyle(thread.fourLensSummary.hasData ? Color.primary : Color.secondary)
+                        .multilineTextAlignment(.trailing)
+                } label: {
+                    Label("最易沉海", systemImage: "archivebox")
+                }
+
+                HStack(spacing: 10) {
+                    Text("时间占比与事件频次独立分账，不互相污染，全部数据留在本机。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    Button("清空今日观测") {
+                        thread.clearAttentionLedger()
+                    }
+                    .disabled(!thread.fourLensSummary.hasData)
+                }
+            }
 
             Section("墨咕记忆与省流规则") {
                 Text("已记住 \(thread.memorySnapshot.mainlines.count) 条忙碌主线 · 已沉淀 \(thread.memorySnapshot.appRules.count) 条分应用省流规则 · 本地命中 \(thread.memorySnapshot.localRuleHits) 次（约省 \(thread.memorySnapshot.estimatedTokensSaved) tokens）")
