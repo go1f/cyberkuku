@@ -102,6 +102,32 @@ enum InterruptionAndFeishuAnalyzer {
         "notification center", "通知中心", "usernotificationcenter"
     ]
 
+    /// 系统诊断、监控与清理工具：属于短时排查/系统维护窗口，绝不应进入工作主线或被归并成任务。
+    private static let systemUtilityBundlePrefixes: [String] = [
+        "com.apple.activitymonitor",
+        "com.apple.systempreferences",
+        "com.apple.console",
+        "com.apple.diskutility",
+        "com.apple.systemprofiler",
+        "com.apple.coreservicesuiagent",
+        "com.apple.loginwindow",
+        "com.apple.forcequit",
+        "com.macpaw.cleanmymac",
+        "com.tencent.lemon",
+        "com.bjango.istatmenus"
+    ]
+
+    private static let systemUtilityAppNames: Set<String> = [
+        "活动监视器", "activity monitor",
+        "系统设置", "system settings",
+        "系统偏好设置", "system preferences",
+        "控制台", "console",
+        "磁盘工具", "disk utility",
+        "系统信息", "system information",
+        "强制退出", "force quit",
+        "腾讯柠檬清理", "cleanmymac"
+    ]
+
     private static let quickChatBundleKeywords: [String] = [
         "tencent.xinwechat", "wechat", "weixin",
         "tinyspeck.slackmacgap", "slack",
@@ -215,6 +241,21 @@ enum InterruptionAndFeishuAnalyzer {
         }
 
         let cleanedTitle = stripUnreadBadges(windowTitle)
+
+        // 1.5 系统诊断工具与系统资源告警（如「活动监视器」「内存占用高」）：静默跳过并保护原主线
+        if systemUtilityBundlePrefixes.contains(where: { lowerBundle.hasPrefix($0) })
+            || systemUtilityAppNames.contains(lowerApp)
+            || ContextEventSource.isSystemAlertNoise(cleanedTitle) {
+            return SignalEnrichment(
+                cleanSubject: "",
+                feishuScene: nil,
+                interruptionKind: .systemNotification,
+                shouldIgnoreAsMicroSwitch: true,
+                shouldProtectMainline: true,
+                sceneTag: "系统诊断/告警"
+            )
+        }
+
         let combinedLower = ([cleanedTitle, section, documentHint, webHostHint] + clues)
             .joined(separator: " ")
             .lowercased()
@@ -505,6 +546,28 @@ enum InterruptionAndFeishuAnalyzer {
         guard call.interruptionKind == .incomingCall && call.shouldProtectMainline,
               notif.interruptionKind == .systemNotification && notif.shouldIgnoreAsMicroSwitch,
               raycast.interruptionKind == .launcher && raycast.shouldIgnoreAsMicroSwitch else {
+            return false
+        }
+
+        // 5.5 V2.3.1 系统诊断工具与「内存占用高」资源告警过滤
+        let activityMon = analyze(
+            bundleID: "com.apple.ActivityMonitor",
+            appName: "活动监视器",
+            windowTitle: ""
+        )
+        let memAlert = analyze(
+            bundleID: "com.apple.coreservicesuiagent",
+            appName: "系统弹窗",
+            windowTitle: "内存占用高"
+        )
+        let normalMemDev = analyze(
+            bundleID: "com.apple.dt.Xcode",
+            appName: "Xcode",
+            windowTitle: "优化内存分配策略.swift"
+        )
+        guard activityMon.shouldIgnoreAsMicroSwitch && activityMon.shouldProtectMainline,
+              memAlert.shouldIgnoreAsMicroSwitch && memAlert.shouldProtectMainline,
+              !normalMemDev.shouldIgnoreAsMicroSwitch && normalMemDev.interruptionKind == .none else {
             return false
         }
 

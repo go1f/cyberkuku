@@ -360,14 +360,45 @@ actor ThreadMemoryStore {
             .appendingPathComponent("thread-memory.json", isDirectory: false)
     }
 
+    private static let systemNoiseAppNames: [String] = [
+        "活动监视器", "activity monitor",
+        "系统设置", "system settings",
+        "系统偏好设置", "system preferences",
+        "控制台", "console",
+        "磁盘工具", "disk utility",
+        "强制退出", "force quit",
+        "系统信息", "system information",
+        "通知中心", "notification center",
+        "raycast", "spotlight"
+    ]
+
+    static func isSystemNoiseMemory(_ text: String) -> Bool {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        if ContextEventSource.isSystemAlertNoise(lower) {
+            return true
+        }
+        return systemNoiseAppNames.contains { lower == $0 || lower.contains($0) }
+    }
+
     init(storageURL: URL? = nil) {
         let resolvedURL = storageURL ?? Self.defaultStorageURL()
         self.storageURL = resolvedURL
         if let state = Self.loadState(from: resolvedURL) {
-            self.mainlines = state.mainlines
-            self.appRules = state.appRules
+            let cleanedMainlines = state.mainlines.filter {
+                !Self.isSystemNoiseMemory($0.shortTitle) && !Self.isSystemNoiseMemory($0.summary)
+            }
+            let cleanedRules = state.appRules.filter {
+                !Self.isSystemNoiseMemory($0.appName) && !Self.isSystemNoiseMemory($0.bundleID ?? "")
+            }
+            self.mainlines = cleanedMainlines
+            self.appRules = cleanedRules
             self.localRuleHits = max(0, state.localRuleHits)
             self.estimatedTokensSaved = max(0, state.estimatedTokensSaved)
+            // 升级后若检测到历史脏记忆（如「内存占用高」/「活动监视器」），立即自动净化落盘。
+            if cleanedMainlines.count != state.mainlines.count || cleanedRules.count != state.appRules.count {
+                persist()
+            }
         }
     }
 
@@ -391,11 +422,16 @@ actor ThreadMemoryStore {
         now: Date = Date()
     ) {
         let cleanTitle = Self.cleanText(shortTitle, maxLength: 28)
-        guard !cleanTitle.isEmpty, !ContextEventSource.isSensitiveText(cleanTitle) else { return }
+        guard !cleanTitle.isEmpty,
+              !ContextEventSource.isSensitiveText(cleanTitle),
+              !Self.isSystemNoiseMemory(cleanTitle) else { return }
 
-        let cleanSummary = ContextEventSource.isSensitiveText(summary)
+        let cleanSummary = (ContextEventSource.isSensitiveText(summary) || Self.isSystemNoiseMemory(summary))
             ? ""
             : Self.cleanText(summary, maxLength: 140)
+        if !summary.isEmpty && Self.isSystemNoiseMemory(summary) {
+            return
+        }
         let cleanApp = Self.cleanText(app, maxLength: 40)
         let cleanKeywords = Self.cleanTermList(keywords, maxItems: 12, maxLength: 24)
             .filter { !ContextEventSource.isSensitiveText($0) }
@@ -1883,6 +1919,37 @@ extension ThreadMemoryStore {
               decodedLegacy.distinctEpisodes == 4,
               decodedLegacy.semanticUpdates == 0,
               decodedLegacy.sessionHits == 4 else {
+            return false
+        }
+
+        // 8. V2.3.1 自动净化「内存占用高」/「活动监视器」旧脏记忆并阻断再次写入
+        let dirtyURL = tempDir.appendingPathComponent("dirty-memory.json")
+        let dirtyJSON = Data("""
+        {
+          "schemaVersion": 1,
+          "mainlines": [
+            { "id": "dirty-1", "shortTitle": "内存占用高", "summary": "系统告警", "apps": ["活动监视器"], "keywords": [], "totalFocusSeconds": 60, "sessionHits": 5, "lastActiveAt": "2026-12-25T07:49:00.000Z", "confidence": 0.9 },
+            { "id": "dirty-2", "shortTitle": "活动监视器", "summary": "", "apps": ["活动监视器"], "keywords": [], "totalFocusSeconds": 30, "sessionHits": 2, "lastActiveAt": "2026-12-25T07:50:00.000Z", "confidence": 0.8 },
+            { "id": "clean-1", "shortTitle": "Mokuku 修复", "summary": "排查误报", "apps": ["Xcode"], "keywords": ["mokuku"], "totalFocusSeconds": 1800, "sessionHits": 3, "lastActiveAt": "2026-12-25T08:00:00.000Z", "confidence": 0.9 }
+          ],
+          "appRules": [
+            { "id": "com.apple.activitymonitor", "appName": "活动监视器", "bundleID": "com.apple.ActivityMonitor", "stripSuffixes": [], "stripPrefixes": [], "preferredSource": "windowTitle", "ignoreTitles": [], "rationale": "", "confidence": 0.9, "learnedCount": 1, "updatedAt": "2026-12-25T08:00:00.000Z", "enabled": true }
+          ],
+          "localRuleHits": 0,
+          "estimatedTokensSaved": 0
+        }
+        """.utf8)
+        try? dirtyJSON.write(to: dirtyURL)
+        let sanitizedStore = ThreadMemoryStore(storageURL: dirtyURL)
+        let afterSanitize = await sanitizedStore.snapshot()
+        guard afterSanitize.mainlines.map(\.shortTitle) == ["Mokuku 修复"],
+              afterSanitize.appRules.isEmpty else {
+            return false
+        }
+        await sanitizedStore.upsertMainline(shortTitle: "内存占用高", summary: "系统提示", app: "活动监视器", keywords: [], focusSecondsDelta: 100, confidence: 0.95)
+        await sanitizedStore.upsertMainline(shortTitle: "正常任务", summary: "被内存占用高污染", app: "DeepSeek Harness", keywords: [], focusSecondsDelta: 100, confidence: 0.95)
+        let afterReject = await sanitizedStore.snapshot()
+        guard afterReject.mainlines.map(\.shortTitle) == ["Mokuku 修复"] else {
             return false
         }
 

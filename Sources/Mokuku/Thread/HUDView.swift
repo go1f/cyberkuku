@@ -93,7 +93,7 @@ enum HUDLayout {
         if visualUnits(s) <= maxUnits { return s }
 
         // 2. 按强结构分隔符取核心主段（跳过纯应用名壳子，保留真正干活的主题）
-        let appShells: Set<String> = ["飞书", "飞书云文档", "Lark", "Chrome", "Google Chrome", "Safari", "Edge", "VS Code", "Xcode", "微信", "DSH", "Keynote", "Finder", "预览"]
+        let appShells: Set<String> = ["飞书", "飞书云文档", "Lark", "Chrome", "Google Chrome", "Safari", "Edge", "VS Code", "Xcode", "微信", "DSH", "DeepSeek Harness", "Qoder", "Cursor", "Antigravity", "Keynote", "Finder", "预览"]
         let normalized = s
             .replacingOccurrences(of: " — ", with: " | ")
             .replacingOccurrences(of: " – ", with: " | ")

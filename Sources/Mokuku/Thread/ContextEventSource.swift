@@ -145,9 +145,29 @@ final class ContextEventSource: @unchecked Sendable {
     private static let safeSectionRoles: Set<String> = [
         "AXTab",
         "AXRadioButton",
-        "AXRow",
-        "AXButton",
-        "AXMenuItem"
+        "AXRow"
+    ]
+
+    /// 系统资源告警/诊断提示词（绝不能作为用户正在推进的任务主线或记忆锚点）。
+    static let systemAlertNoiseKeywords: [String] = [
+        "内存占用高",
+        "高内存占用",
+        "内存压力",
+        "内存不足",
+        "用尽应用程序内存",
+        "应用程序内存",
+        "cpu 占用过高",
+        "cpu占用过高",
+        "磁盘空间不足",
+        "磁盘已满",
+        "电量不足",
+        "电池电量低",
+        "强制退出应用程序",
+        "memory pressure",
+        "high memory usage",
+        "out of application memory",
+        "low disk space",
+        "force quit applications"
     ]
 
     private static let safeDescriptionRoles: Set<String> = [
@@ -318,6 +338,12 @@ final class ContextEventSource: @unchecked Sendable {
         return isSensitiveText("\(title) \(section)")
     }
 
+    static func isSystemAlertNoise(_ text: String) -> Bool {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        return systemAlertNoiseKeywords.contains { lower.contains($0) }
+    }
+
     static func safeFocusedRole(for rawRole: String) -> String {
         safeFocusedRoles.contains(rawRole) ? rawRole : ""
     }
@@ -407,9 +433,10 @@ final class ContextEventSource: @unchecked Sendable {
             candidateClues.append(sanitizedDoc)
         }
 
+        let effectiveSection = isSystemAlertNoise(rawSection) ? "" : rawSection
         let normalizedClues = normalizeClues(
-            candidateClues,
-            excluding: [rawTitle, rawSection]
+            candidateClues.filter { !isSystemAlertNoise($0) },
+            excluding: [rawTitle, effectiveSection]
         )
 
         let sensitive =
@@ -451,7 +478,7 @@ final class ContextEventSource: @unchecked Sendable {
             bundleID: bundleID,
             appName: appName,
             windowTitle: rawTitle,
-            section: rawSection,
+            section: effectiveSection,
             documentHint: sanitizedDoc,
             webHostHint: webHostHint,
             clues: normalizedClues,
@@ -469,6 +496,9 @@ final class ContextEventSource: @unchecked Sendable {
         }
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return false }
+        if isSystemAlertNoise(trimmed) {
+            return true
+        }
         return transientExactTitles.contains(trimmed)
     }
 
@@ -1763,6 +1793,31 @@ final class ContextEventSource: @unchecked Sendable {
               signals[1].section.isEmpty,
               signals[1].documentHint.isEmpty,
               threadNames.allSatisfy({ $0 == workerThreadName }) else {
+            return false
+        }
+
+        // V2.3.1 系统资源告警与 AXButton 噪声过滤校验（不误伤正常开发标题）
+        guard isTransientDialog(windowRole: "AXWindow", windowSubrole: "AXStandardWindow", title: "内存占用高"),
+              isTransientDialog(windowRole: "AXWindow", windowSubrole: "AXStandardWindow", title: "High Memory Usage"),
+              !isTransientDialog(windowRole: "AXWindow", windowSubrole: "AXStandardWindow", title: "优化内存分配策略"),
+              !safeSectionRoles.contains("AXButton"),
+              !safeSectionRoles.contains("AXMenuItem") else {
+            return false
+        }
+        let strippedAlertSignal = buildSignal(
+            timestamp: 99,
+            pid: 555,
+            bundleID: "com.deepseek.dsh",
+            appName: "DeepSeek Harness",
+            focusRole: "AXButton",
+            rawTitle: "优化内存分配策略 — DeepSeek Harness",
+            rawSection: "内存占用高",
+            rawClues: ["内存占用高", "任务面板"],
+            trigger: .axFocus
+        )
+        guard !strippedAlertSignal.isTransientDialog,
+              strippedAlertSignal.section.isEmpty,
+              strippedAlertSignal.clues == ["任务面板"] else {
             return false
         }
 

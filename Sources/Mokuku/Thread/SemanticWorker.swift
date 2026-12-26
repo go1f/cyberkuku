@@ -253,6 +253,8 @@ enum SemanticPromptCodec {
 - relation 只能取 "same_as_task"、"new_task"、"side_look" 之一。
 - merge_into_id 仅在 relation 为 "same_as_task" 时填写，且必须严格来自 history[].id 整数列表；其余情况为 null。
 - reason 不超过 18 个汉字，仅陈述可核验证据。
+- 严禁根据 memories 或纯应用名臆造不存在于当前窗口证据里的主题（如看到空白标题、应用名壳子或系统资源告警绝不可强行套用“内存占用高”等旧记忆）；系统诊断、弹窗或按钮状态提示一律判为 side_look，不得作为主线短标题。
+- 只要 raw_title 带有明显可复用的固定应用后缀/前缀（如 " — DeepSeek Harness"、" - Google Chrome"）或空白壳子词，无论 deep_distill 是否为 true 都主动给出简洁的 app_rule 帮助本机省流。
 - app_rule.preferred_source 只能取 "windowTitle"|"section"|"documentHint"|"webHostHint"|"firstClue"。无明显可复用规律时 app_rule 填 null。
 
 输出格式：
@@ -269,6 +271,7 @@ enum SemanticPromptCodec {
     struct PayloadCurrent: Encodable {
         let id: Int
         let title: String
+        let raw_title: String
         let app: String
         let bundle_id: String
         let section: String
@@ -326,6 +329,7 @@ enum SemanticPromptCodec {
             current: PayloadCurrent(
                 id: current.id,
                 title: current.title,
+                raw_title: safeSignal?.windowTitle ?? "",
                 app: current.sourceApp,
                 bundle_id: safeSignal?.bundleID ?? "",
                 section: safeSignal?.section ?? "",
@@ -747,6 +751,19 @@ actor SemanticWorker {
         guard !snapshot.isDemo, let current = snapshot.current else { return }
         if signal?.isSensitive == true || signal?.isTransientDialog == true { return }
 
+        // 零证据防幻觉门禁：窗口标题、分区、文档、域名、线索全为空且标题仅剩应用名壳子时，绝不调用 LLM 防止套用旧记忆臆造主题。
+        if let sig = signal {
+            let hasAnyTextEvidence =
+                !sig.windowTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                !sig.section.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                !sig.documentHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                !sig.webHostHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                sig.clues.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            if !hasAnyTextEvidence && current.title.trimmingCharacters(in: .whitespacesAndNewlines) == current.sourceApp.trimmingCharacters(in: .whitespacesAndNewlines) {
+                return
+            }
+        }
+
         // 低流量模式：若已命中本地学会的清洗规则且短标题清楚，直接省流零调用
         if config.trafficMode == .low && !shouldCallInLowTrafficMode(snapshot: snapshot, current: current, localRuleMatched: localRuleMatched) {
             return
@@ -1075,7 +1092,64 @@ actor SemanticWorker {
             return false
         }
 
-        // 5. 关闭模型时（.off）零请求不变量
+        // 5. V2.3.1 raw_title 透传校验（解锁 DeepSeek Harness 等应用规则提炼）+ 零证据防幻觉门禁
+        let dshSignal = ContextSignal(
+            timestamp: 10,
+            pid: 333,
+            bundleID: "com.deepseek.dsh",
+            appName: "DeepSeek Harness",
+            windowTitle: "重构登录流程 — DeepSeek Harness",
+            trigger: .axTitle
+        )
+        let dshSnap = ContextSnapshot(
+            revision: 1,
+            current: ContextTask(id: 1, title: "重构登录流程", sourceApp: "DeepSeek Harness"),
+            primaryReturn: nil,
+            recent: [],
+            candidate: nil,
+            justInterrupted: false,
+            isDemo: false,
+            structuralRevision: 1
+        )
+        guard let dshBody = try? SemanticPromptCodec.buildRequestBody(
+            config: localCfg,
+            snapshot: dshSnap,
+            signal: dshSignal
+        ),
+        let dshBodyText = String(data: dshBody, encoding: .utf8),
+        dshBodyText.contains("raw_title"),
+        dshBodyText.contains("重构登录流程 — DeepSeek Harness") else {
+            return false
+        }
+
+        let emptyEvidenceSignal = ContextSignal(
+            timestamp: 20,
+            pid: 444,
+            bundleID: "com.qoder.app",
+            appName: "Qoder",
+            windowTitle: "",
+            trigger: .activation
+        )
+        let emptyEvidenceSnap = ContextSnapshot(
+            revision: 2,
+            current: ContextTask(id: 2, title: "Qoder", sourceApp: "Qoder"),
+            primaryReturn: nil,
+            recent: [],
+            candidate: nil,
+            justInterrupted: false,
+            isDemo: false,
+            structuralRevision: 2
+        )
+        let gateWorker = SemanticWorker()
+        await gateWorker.updateConfig(SemanticServiceConfig(baseURL: "http://127.0.0.1:1/v1", model: "mock", trafficMode: .unlimited), apiKey: "")
+        await gateWorker.submit(snapshot: emptyEvidenceSnap, signal: emptyEvidenceSignal) { _, _ in }
+        try? await Task.sleep(for: .milliseconds(500))
+        let gateStats = await gateWorker.currentStats()
+        guard gateStats.requestCount == 0 else {
+            return false
+        }
+
+        // 6. 关闭模型时（.off）零请求不变量
         let worker = SemanticWorker()
         await worker.updateConfig(SemanticServiceConfig(trafficMode: .off), apiKey: "")
         await worker.submit(snapshot: SemanticPromptCodec.sampleTestSnapshot(), signal: nil) { _, _ in }
